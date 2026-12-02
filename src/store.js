@@ -3,7 +3,10 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { config } from './config.js';
 
-fs.mkdirSync(config.dataDir, { recursive: true });
+// 0700: thư mục chứa token của cả công ty — người dùng khác trên máy không
+// được liệt kê, càng không được đọc. Chỉ có hiệu lực lúc TẠO; thư mục đã có từ
+// trước phải `chmod -R o-rwx .data` một lần (xem docs/deploy-vm.md).
+fs.mkdirSync(config.dataDir, { recursive: true, mode: 0o700 });
 const FILE = path.join(config.dataDir, 'tokens.json');
 
 // ── Mã hoá at-rest ────────────────────────────────────────────────────────

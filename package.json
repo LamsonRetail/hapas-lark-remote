@@ -18,7 +18,8 @@
     "token": "node token.js",
     "keepalive": "node src/keepalive.js",
     "test:write": "node test/smoke-write.js",
-    "test:base": "node --test test/base-config.js"
+    "test:base": "node --test test/base-config.js",
+    "test:admin": "node --test test/admin-local.js"
   },
   "engines": {
     "node": ">=22"

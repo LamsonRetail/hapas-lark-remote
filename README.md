@@ -157,7 +157,7 @@ Bật bằng bốn biến — thiếu một cái là nút không hiện:
 
 | Biến | Ở đâu | Là gì |
 |---|---|---|
-| `ADMIN_TOKEN` | `.env` của server | Chưa đặt thì `POST /admin/refresh` **không tồn tại** (404) |
+| `ADMIN_TOKEN` | `.env` của server | Chưa đặt thì `POST /admin/refresh` **không tồn tại** (404). Cũng là token của `GET /admin/grants` / `POST /admin/revoke` — hai route này chỉ nhận từ loopback trong container (LSR Control gọi qua `docker exec`), xem [docs/technical.md](docs/technical.md) mục "Thu hồi truy cập" |
 | `MCP_ADMIN_TOKEN` | Vercel | Đúng bằng `ADMIN_TOKEN` ở trên |
 | `MCP_SERVER_URL` | Vercel | Bằng `PUBLIC_URL` của server |
 | `DASHBOARD_ADMIN_TOKEN` | Vercel | Token người vận hành dán tay trên trang |
