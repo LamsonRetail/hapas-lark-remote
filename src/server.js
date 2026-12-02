@@ -12,6 +12,22 @@ import { startCanary } from './canary.js';
 import { startKeepalive } from './keepalive.js';
 import { buildAdminRouter, adminEnabled } from './admin.js';
 
+/**
+ * Mọi file/thư mục server ghi ra chỉ chủ sở hữu đọc được: 0600 / 0700.
+ *
+ * Đo trên production: `audit-spill.ndjson`, `canary.json` từng là 0644,
+ * `files/` và `logs/` là 0755 — tài khoản nào trên máy cũng đọc được. Từng chỗ
+ * ghi đã tự đặt `mode` (kể cả những chỗ chạy lúc import, trước dòng này); umask
+ * là lưới đỡ cho chỗ ghi mới sau này mà ai đó quên. Đặt ở đây chứ không ở
+ * config.js để không đụng tới dashboard/build.mjs (cũng nạp config.js). Windows
+ * bỏ qua cả hai.
+ */
+try {
+  process.umask(0o077);
+} catch {
+  /* worker thread không đặt được umask */
+}
+
 resetFiles(); // file tạm của lần chạy trước không còn ai giữ link
 
 const app = express();
@@ -162,7 +178,7 @@ const server = app.listen(config.port, () => {
   console.log(`  users  : ${listUsers().length} đã đăng nhập`);
   console.log(`  audit  : ${auditEnabled ? "Supabase → audit_logs (source='url')" : 'TẮT (thiếu SUPABASE_URL / SERVICE_ROLE_KEY)'}`);
   console.log(`  machine: ${auditEnabled ? "Supabase → machines (machine_id 'url-*')" : 'TẮT'}`);
-  console.log(`  admin  : ${adminEnabled ? 'POST /admin/refresh (gia hạn token, cần x-admin-token)' : 'TẮT (chưa đặt ADMIN_TOKEN)'}`);
+  console.log(`  admin  : ${adminEnabled ? 'POST /admin/refresh (gia hạn token, cần x-admin-token); GET /admin/grants + POST /admin/revoke chỉ từ loopback' : 'TẮT (chưa đặt ADMIN_TOKEN)'}`);
   startCanary();
   startKeepalive();
 });

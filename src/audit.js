@@ -114,7 +114,11 @@ function spill(rows, why) {
       fs.renameSync(SPILL, SPILL + '.prev');
     }
     const at = new Date().toISOString();
-    fs.appendFileSync(SPILL, rows.map((r) => JSON.stringify({ _spilled_at: at, _why: why, ...r })).join('\n') + '\n');
+    // 0600: bản ghi audit có open_id, tên người và tham số tool — không phải
+    // thứ mọi tài khoản trên máy được đọc. `mode` chỉ áp lúc TẠO file.
+    fs.appendFileSync(SPILL, rows.map((r) => JSON.stringify({ _spilled_at: at, _why: why, ...r })).join('\n') + '\n', {
+      mode: 0o600,
+    });
     spilled += rows.length;
     // Mỗi lô một dòng log thì 402 kéo dài sẽ ngập màn hình. Báo theo mốc.
     if (spilled === rows.length || spilled % 200 < rows.length) {
@@ -228,7 +232,7 @@ async function drainSpill() {
       fs.unlinkSync(SPILL);
       console.log(`[audit] đã nạp lại xong toàn bộ file dự phòng`);
     } else {
-      fs.writeFileSync(SPILL + '.tmp', rest.join('\n') + '\n');
+      fs.writeFileSync(SPILL + '.tmp', rest.join('\n') + '\n', { mode: 0o600 });
       fs.renameSync(SPILL + '.tmp', SPILL);
       console.log(`[audit] nạp lại ${rows.length} bản ghi, còn ${rest.length} dòng`);
     }

@@ -177,6 +177,45 @@ quay đầu.
 
 ---
 
+## 8. Quyền file trong `.data/` (02/12/2026)
+
+Đo trên production: `audit-spill.ndjson`, `canary.json` là `0644`; `files/`,
+`logs/` là `0755` — tài khoản nào trên máy cũng đọc được log có tên người dùng,
+bản ghi audit và file xuất từ tài liệu nội bộ.
+
+Từ bản này server và supervisor đặt `umask 077`, và mọi chỗ ghi tự đặt
+`mode: 0o600` (file) / `0o700` (thư mục). Nhưng `mode` **chỉ áp lúc tạo**: file
+và thư mục đã có từ trước giữ nguyên quyền cũ. Sau khi dựng lại ảnh, chạy **một
+lần** trên host:
+
+```bash
+cd /opt/lark-mcp-remote
+sudo chmod -R o-rwx .data     # bỏ quyền của "other"
+ls -la .data .data/files .data/logs   # kiểm: không còn r/w/x ở cột cuối
+```
+
+Không cần restart: server mở lại file mỗi lần ghi. Chủ sở hữu vẫn là
+`mcp-deploy` (uid 1007, xem compose), nên sao lưu bằng tài khoản đó vẫn đọc được.
+
+## 9. `/admin/grants` và `/admin/revoke` cho LSR Control
+
+Chỉ nhận request từ **loopback trong container** — xem docs/technical.md, mục
+"Thu hồi truy cập". Không đổi `.env`, không đổi Caddy, không publish cổng: chỉ
+cần build lại ảnh (`docker compose up -d --build`). Kiểm từ host:
+
+```bash
+# Từ trong container: phải ra 200 + JSON
+printf '%s' "$ADMIN_TOKEN" | docker exec -i lark-mcp-remote node -e '
+  let t="";process.stdin.on("data",d=>t+=d).on("end",async()=>{
+  const r=await fetch("http://127.0.0.1:8787/admin/grants",{headers:{"x-admin-token":t.trim()}});
+  console.log(r.status,(await r.text()).slice(0,200))})'
+
+# Từ ngoài, qua Caddy: phải ra 404 {"error":"not found"}
+curl -s -H "x-admin-token: $ADMIN_TOKEN" https://mcp.hapas.vn/admin/grants
+```
+
+---
+
 ## Hai người đang kẹt, nhắn trước khi chuyển
 
 - **Trần Thị Vân Anh** — phiên Lark đã chết, bắt buộc đăng nhập lại

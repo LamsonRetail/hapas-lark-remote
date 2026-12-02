@@ -57,7 +57,7 @@ const loadState = () => {
 };
 const saveState = (s) => {
   try {
-    fs.writeFileSync(STATE_FILE, JSON.stringify(s, null, 2));
+    fs.writeFileSync(STATE_FILE, JSON.stringify(s, null, 2), { mode: 0o600 });
   } catch (e) {
     console.error('[canary] không ghi được state:', e.message);
   }

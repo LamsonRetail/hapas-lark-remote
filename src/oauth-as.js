@@ -93,10 +93,12 @@ const appNameOf = (db, clientId) => {
 export function revokeGrant({ openId, clientId = null, name = '' }) {
   const db = load();
   const revoked = [];
+  const grants = new Set(); // số LẦN CẤP bị bỏ — một lần cấp = một cặp access + refresh
   for (const [hash, t] of Object.entries(db.tokens)) {
     if (t.openId !== openId) continue;
     if (clientId && t.clientId !== clientId) continue;
     revoked.push(t.kind);
+    grants.add(grantKeyOf(hash, t));
     delete db.tokens[hash];
   }
 
@@ -119,10 +121,59 @@ export function revokeGrant({ openId, clientId = null, name = '' }) {
   );
   return {
     tokens: revoked.length,
+    grants: grants.size,
     clientsLeft: clientsLeft.size,
     larkTokenDeleted: clientsLeft.size === 0 && hadLarkToken,
     found: revoked.length > 0 || hadLarkToken,
   };
+}
+
+/**
+ * Khoá gom token thành "lần cấp". Token cấp TRƯỚC bản vá cặp không có `grantId`
+ * nên mỗi cái tự đứng một mình — khoá theo hash, nhưng hash KHÔNG bao giờ rời
+ * khỏi module này (xem listGrants).
+ */
+const grantKeyOf = (hash, t) => (t.grantId ? `g:${t.grantId}` : `h:${hash}`);
+
+/**
+ * Danh sách chỗ cắm còn sống, gom theo lần cấp — cho `GET /admin/grants`.
+ *
+ * CHỈ trả siêu dữ liệu: không token, không hash, không scope. Thứ này đi ra
+ * khỏi tiến trình (sang LSR Control), nên cái gì không cần để hiển thị thì
+ * không có mặt ở đây — lỡ tay in cả object ra log cũng không lộ được gì.
+ *
+ * Token hết hạn bị bỏ qua giống `resolveBearer`: chúng không còn dùng được,
+ * và vòng dọn mỗi phút sẽ xoá chúng khỏi đĩa.
+ */
+export function listGrants(now = Date.now()) {
+  const db = load();
+  const byKey = new Map();
+  for (const [hash, t] of Object.entries(db.tokens)) {
+    if (t.expiresAt < now) continue;
+    const key = grantKeyOf(hash, t);
+    const g = byKey.get(key);
+    if (!g) {
+      byKey.set(key, {
+        openId: t.openId,
+        name: t.name || '',
+        clientId: t.clientId,
+        clientApp: appNameOf(db, t.clientId),
+        issuedAt: t.issuedAt || null,
+        expiresAt: t.expiresAt,
+      });
+      continue;
+    }
+    // Hạn của lần cấp = hạn của refresh token (sống lâu nhất trong cặp)
+    g.expiresAt = Math.max(g.expiresAt, t.expiresAt);
+    if (t.issuedAt) g.issuedAt = Math.max(g.issuedAt || 0, t.issuedAt);
+    if (t.name) g.name = t.name;
+  }
+  return [...byKey.values()];
+}
+
+/** open_id này có bất kỳ token nào trên đĩa không — tính cả token đã hết hạn. */
+export function hasAnyToken(openId, clientId = null) {
+  return Object.values(load().tokens).some((t) => t.openId === openId && (!clientId || t.clientId === clientId));
 }
 
 export function resolveBearer(token) {
@@ -474,7 +525,11 @@ export function buildOAuthRouter() {
   // Đã từng có `/admin/revoke` cho dashboard bấm từ xa. Bỏ đi vì không dựng
   // được đăng nhập cho dashboard: một endpoint thu hồi mở ra HTTP mà chỉ dựa
   // vào một secret dùng chung là quá nhiều rủi ro cho thứ `npm run revoke` đã
-  // làm được. Cần lại thì lấy từ git — `revokeGrant()` vẫn còn nguyên.
+  // làm được.
+  //
+  // Nay `/admin/revoke` quay lại ở admin.js nhưng KHÔNG mở ra internet: chỉ
+  // nhận request từ loopback, không qua proxy, có token quản trị. Từ ngoài
+  // (qua Caddy) nó trông y hệt một route không tồn tại. Xem admin.js.
 
   return r;
 }

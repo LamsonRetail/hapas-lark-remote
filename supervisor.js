@@ -27,12 +27,27 @@ import https from 'node:https';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+/**
+ * Mọi file/thư mục do supervisor VÀ server (tiến trình con thừa hưởng umask)
+ * đẻ ra đều chỉ chủ sở hữu đọc được: 0600 / 0700.
+ *
+ * Đo trên production: `audit-spill.ndjson`, `canary.json` là 0644, `files/` và
+ * `logs/` là 0755 — tài khoản nào trên máy cũng đọc được log có tên người dùng
+ * và file xuất ra từ tài liệu nội bộ. Từng chỗ ghi đã tự đặt `mode`, umask là
+ * lưới đỡ cho chỗ ghi mới sau này mà ai đó quên. Windows bỏ qua cả hai.
+ */
+try {
+  process.umask(0o077);
+} catch {
+  /* worker thread không đặt được umask — các chỗ ghi vẫn tự đặt mode */
+}
+
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const ENV = path.join(ROOT, '.env');
 if (fs.existsSync(ENV)) process.loadEnvFile(ENV);
 
 const LOG_DIR = path.join(ROOT, '.data', 'logs');
-fs.mkdirSync(LOG_DIR, { recursive: true });
+fs.mkdirSync(LOG_DIR, { recursive: true, mode: 0o700 });
 const logPath = path.join(LOG_DIR, 'server.log');
 const MAX_LOG_BYTES = 10 * 1024 * 1024;
 
@@ -57,7 +72,7 @@ function write(line) {
     if (fs.existsSync(logPath) && fs.statSync(logPath).size > MAX_LOG_BYTES) {
       fs.renameSync(logPath, path.join(LOG_DIR, 'server.prev.log'));
     }
-    fs.appendFileSync(logPath, `[${new Date().toISOString()}] ${line}\n`);
+    fs.appendFileSync(logPath, `[${new Date().toISOString()}] ${line}\n`, { mode: 0o600 });
   } catch {
     /* log hỏng thì kệ, đừng làm chết supervisor */
   }
@@ -68,7 +83,7 @@ function setEnvVar(key, value) {
   txt = new RegExp(`^${key}=.*$`, 'm').test(txt)
     ? txt.replace(new RegExp(`^${key}=.*$`, 'm'), `${key}=${value}`)
     : txt.replace(/\n*$/, '\n') + `${key}=${value}\n`;
-  fs.writeFileSync(ENV, txt);
+  fs.writeFileSync(ENV, txt, { mode: 0o600 }); // .env có TOKEN_ENC_KEY — chỉ áp lúc tạo file
   process.env[key] = value;
 }
 

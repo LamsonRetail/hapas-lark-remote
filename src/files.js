@@ -15,7 +15,7 @@ import { config } from './config.js';
  */
 
 const DIR = path.join(config.dataDir, 'files');
-fs.mkdirSync(DIR, { recursive: true });
+fs.mkdirSync(DIR, { recursive: true, mode: 0o700 });
 
 const TTL_MS = 60 * 60 * 1000; // 1 tiếng
 const meta = new Map(); // id → { name, mime, openId, expiresAt }
@@ -33,7 +33,8 @@ setInterval(sweep, 10 * 60 * 1000).unref();
 
 export function saveFile({ buffer, name, mime = 'application/octet-stream', openId }) {
   const id = crypto.randomBytes(16).toString('hex');
-  fs.writeFileSync(path.join(DIR, id), buffer);
+  // File xuất ra có thể chứa dữ liệu nội bộ: chỉ tiến trình server đọc được.
+  fs.writeFileSync(path.join(DIR, id), buffer, { mode: 0o600 });
   meta.set(id, { name, mime, openId, expiresAt: Date.now() + TTL_MS });
   return {
     download_url: `${config.publicUrl}/files/${id}`,

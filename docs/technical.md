@@ -138,6 +138,7 @@ hapas-lark-remote/
 │  ├─ audit.js            gom lô, bắn nền, tự bỏ cột schema chưa có + auditAuth
 │  ├─ machines.js         ghi danh tính người dùng remote vào bảng machines
 │  ├─ admin.js            POST /admin/refresh — gia hạn token cho người sắp hết
+│  │                      GET /admin/grants, POST /admin/revoke — chỉ từ loopback (LSR Control)
 │  ├─ canary.js           9 probe đọc + 3 probe ghi mỗi giờ, DM khi hỏng
 │  ├─ canary-write.js     probe ghi: ghi → đọc lại đối chiếu → dọn sạch
 │  ├─ keepalive.js        xoay token 12h/lượt để phiên Lark không rụng sau 7 ngày
@@ -153,6 +154,7 @@ hapas-lark-remote/
 ├─ test/
 │  ├─ e2e.js              đúng luồng Claude: register → authorize → token → gọi tool
 │  ├─ refresh-race.js     ép token hết hạn + nhiều call ập vào cùng lúc
+│  ├─ admin-local.js      /admin/grants + /admin/revoke, offline (npm run test:admin)
 │  └─ parity-check.js     đối chiếu bộ tool với bản zip
 │
 ├─ supabase/
@@ -321,11 +323,32 @@ Luật lọc (`source='url'`, bỏ `canary` và `local-admin`) đóng vào view 
 |---|---|
 | Người dùng tự ngắt | Client gọi `POST /revoke` (RFC 7009, công bố trong OAuth metadata) |
 | Có bearer trong tay | `curl -X POST <URL>/revoke -d "token=<bearer>"` |
-| **Quản trị** | `npm run revoke -- --list` rồi `npm run revoke -- <open_id> [--client <id>]` |
+| **Quản trị (LSR Control)** | `GET /admin/grants`, `POST /admin/revoke` — chỉ từ loopback trong container, xem dưới |
+| Quản trị (tại chỗ, cũ) | `npm run revoke -- --list` rồi `npm run revoke -- <open_id> [--client <id>]` |
 
-`/revoke` đòi **chính** bearer token, mà token nằm trong config connector của người dùng — nên quản trị không có đường thu hồi hộ ai qua HTTP, phải dùng script.
+`/revoke` đòi **chính** bearer token, mà token nằm trong config connector của người dùng — nên quản trị không có đường thu hồi hộ ai qua `/revoke`.
 
-Cả hai đường cùng ngữ nghĩa: bỏ hết bearer của chỗ cắm → `machines.status='revoked'` → xoá token Lark **nếu** đó là chỗ cắm cuối cùng (người đó sẽ phải duyệt lại trên Lark). Cắm lại thì `status` về `active` trên chính dòng cũ.
+`revoke.js` sửa thẳng `oauth.json`/`tokens.json` từ một tiến trình khác — giành ghi với server (cả hai đều ghi lại cả file), và không có trong ảnh Docker. Đường thay thế chạy **trong** tiến trình server:
+
+```
+LSR Control ──docker exec -i lark-mcp-remote node -e <script>──▶ http://127.0.0.1:8787/admin/…
+               (ADMIN_TOKEN đưa qua stdin, không nằm trên dòng lệnh)
+```
+
+| Route | Trả về |
+|---|---|
+| `GET /admin/grants` | `{phien_ban, app:{app_id, domain, so_scope_xin}, tool:{tong, chi_doc, them, nguy_hiem}, nguoi:[{open_id, ten, lark_token:{het_han, refresh_het_han, so_scope}\|null, cho_cam:[{client_id, ung_dung, kieu, cap_luc, het_han}]}]}` — xếp theo tên, tối đa 1000 người × 50 chỗ cắm. Một dòng mỗi người kể cả khi chỉ còn token Lark (token mồ côi). Không token, không hash, không chuỗi scope. |
+| `POST /admin/revoke` `{open_id, client_id?, ai}` | `{thu_hoi, xoa_lark_token}`. `thu_hoi` = số **lần cấp** (cặp access+refresh) bị bỏ. Người không có → 400 `Không có người này.`; `client_id` không thuộc người đó → 400 (nếu không, `revokeGrant` sẽ xoá token Lark vì "hết chỗ cắm"). Chuỗi rỗng ở `client_id` → 400, không coi là "tất cả". Ghi audit `__auth.admin_revoke` kèm `ai`. |
+
+**Ba lớp chặn**, hỏng lớp nào cũng trả cùng một câu `404 {"error":"not found"}` — kể cả khi chưa đặt `ADMIN_TOKEN` — để người ngoài không phân biệt được "tắt", "sai token" hay "sai chỗ":
+
+1. `req.socket.remoteAddress` phải là loopback (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`). Server nghe trên `::` nên gọi `127.0.0.1` từ trong container hiện thành `::ffff:127.0.0.1`. Caddy là container khác, đi vào bằng IP mạng docker (`::ffff:172.x.x.x`) — không bao giờ lọt. Không dùng `req.ip`: bật `trust proxy` lên là nó đọc X-Forwarded-For do người gọi tự khai.
+2. Không có `x-forwarded-for`, `forwarded`, `x-real-ip`, `x-forwarded-host`, `x-forwarded-proto` — phòng ai đó sau này đặt proxy ngay trong máy.
+3. `x-admin-token` khớp `ADMIN_TOKEN` (timingSafeEqual), kiểm **trước** khi đọc body.
+
+Thu hồi chạy trong `withUserLock` của người đó: lượt xoay token Lark đang dở (tool call, keepalive) xong trước rồi mới xoá, nên token không "sống lại" sau khi đã báo xoá. `/admin/refresh` giữ nguyên hành vi cũ (mở ra internet, 401 khi sai token).
+
+Mọi đường cùng ngữ nghĩa (`revokeGrant`): bỏ hết bearer của chỗ cắm → `machines.status='revoked'` → xoá token Lark **nếu** đó là chỗ cắm cuối cùng (người đó sẽ phải duyệt lại trên Lark). Cắm lại thì `status` về `active` trên chính dòng cũ.
 
 > `--yes` chỉ đi được với **open_id chính xác**. Khớp mờ theo tên cộng bỏ xác nhận đã thu hồi nhầm một người thật đúng một lần: `revoke.js Nguy --yes` — "Nguy" vô tình khớp đúng một người nên script coi như đã được chỉ định rõ.
 
