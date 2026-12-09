@@ -244,7 +244,7 @@ function issueTokens(openId, name, clientId, replaceGrantId = null) {
   save(db);
   // Đây là chỗ duy nhất phát bearer — cả lần cắm đầu và mỗi lần xoay refresh
   // token đều đi qua đây, nên chỉ cần ghi danh tính ở một chỗ. Fire-and-forget:
-  // Supabase chết thì người dùng vẫn đăng nhập được.
+  // ghi sổ machines hỏng thì người dùng vẫn đăng nhập được.
   recordAuth({ openId, name, clientId, clientApp: appNameOf(db, clientId) });
   return { access_token: access, refresh_token: refresh, token_type: 'Bearer', expires_in: ttl / 1000 };
 }

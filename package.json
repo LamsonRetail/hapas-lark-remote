@@ -12,17 +12,19 @@
     "test": "node test/e2e.js",
     "test:race": "node test/refresh-race.js",
     "parity": "node test/parity-check.js",
-    "dashboard": "node dashboard/build.mjs && node dashboard/dev.mjs",
-    "dashboard:build": "node dashboard/build.mjs",
+    "dashboard:preview": "node dashboard/build.mjs",
     "revoke": "node revoke.js",
     "token": "node token.js",
     "keepalive": "node src/keepalive.js",
     "test:write": "node test/smoke-write.js",
     "test:base": "node --test test/base-config.js",
-    "test:admin": "node --test test/admin-local.js"
+    "test:admin": "node --test test/admin-local.js",
+    "test:sqlite": "node --test test/sqlite-audit.js test/dashboard-auth.js test/migrate-supabase.js",
+    "test:offline": "node --test test/base-config.js test/admin-local.js test/sqlite-audit.js test/dashboard-auth.js test/migrate-supabase.js",
+    "migrate:supabase": "node src/migrate-supabase.mjs"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",

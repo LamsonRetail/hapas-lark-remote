@@ -11,27 +11,20 @@ import { READ_ONLY, ADDITIVE, DESTRUCTIVE } from './tools/hints.js';
 import { listGrants, hasAnyToken, revokeGrant } from './oauth-as.js';
 
 /**
- * Endpoint quản trị. Hai loại, chặn theo hai cách khác nhau:
- *   - `POST /admin/refresh` — MỞ RA INTERNET, gia hạn token cho người sắp hết.
- *   - `GET /admin/grants`, `POST /admin/revoke` — CHỈ TỪ LOOPBACK trong
- *     container, cho LSR Control. Xem khối ghi chú phía dưới.
+ * Endpoint quản trị — TẤT CẢ chỉ nhận từ LOOPBACK trong container:
+ *   - `GET /admin/grants`, `POST /admin/revoke` — cho LSR Control (qua `docker exec`).
+ *   - `POST /admin/refresh` — gia hạn token cho người sắp hết, gọi tay bằng
+ *     `docker exec lark-mcp-remote curl … http://127.0.0.1:8787/admin/refresh`.
  *
- * /admin/refresh LÀ ĐƯỜNG GHI MỞ RA INTERNET, và `oauth-as.js` đã từng bỏ
- * `/admin/revoke` đúng vì lý do đó. Cho phép ở đây vì blast radius khác hẳn
- * nhau: thu hồi là phá được phiên của người khác, còn gia hạn thì tệ nhất chỉ
- * làm đúng cái việc mà `keepalive` vẫn tự làm mỗi 12 tiếng — kẻ có token mà
- * đứng ngoài cũng không đọc được dữ liệu của ai, không thu hồi được của ai,
- * không cắm thêm được connector nào (thu hồi đòi thêm điều kiện loopback).
+ * /admin/refresh TỪNG mở ra internet, chỉ vì dashboard trên Vercel phải gọi
+ * sang (Vercel giữ `MCP_ADMIN_TOKEN`). Dashboard giờ chạy ngay trong server
+ * (`src/dashboard.js`) và gọi thẳng `runRefresh()` — không còn ai ở ngoài cần
+ * đường này, nên nó về chung ba lớp chặn loopback với grants/revoke (xem khối
+ * ghi chú phía dưới). Nút trên dashboard vẫn đòi `x-admin-token` (ADMIN_TOKEN),
+ * cộng thêm đăng nhập dashboard.
  *
- * Ba lớp chặn, theo thứ tự:
- *   1. Chưa đặt ADMIN_TOKEN thì route KHÔNG tồn tại (404), không phải 401 —
- *      không cấu hình thì không có gì để dò.
- *   2. So token bằng timingSafeEqual, và so TRƯỚC khi đọc body hay đụng store.
- *   3. Mỗi lúc chỉ một lượt chạy. Bấm mười lần thì lượt sau nhận 409, không
- *      phải mười lượt cùng đập vào token endpoint của Lark.
- *
- * Trình duyệt KHÔNG giữ token này: dashboard gọi qua hàm serverless
- * `dashboard/api/refresh.js`, token nằm trong biến môi trường Vercel.
+ * Mỗi lúc chỉ một lượt gia hạn chạy. Bấm mười lần thì lượt sau nhận 409, không
+ * phải mười lượt cùng đập vào token endpoint của Lark.
  */
 
 const TOKEN = (process.env.ADMIN_TOKEN || '').trim();
@@ -159,12 +152,12 @@ export async function refreshDying(hours = DEFAULT_HOURS) {
 //
 // Hỏng BẤT KỲ lớp nào cũng trả cùng một câu 404 `{"error":"not found"}` — kể
 // cả khi chưa đặt ADMIN_TOKEN. Trả 401/403 là cho người ngoài biết route có
-// thật và lớp nào đang chặn. Vì thế hai route này đăng ký CẢ khi tắt, khác
-// `/admin/refresh`: để "tắt" và "bị chặn" trông y hệt nhau.
+// thật và lớp nào đang chặn. Vì thế cả ba route đăng ký CẢ khi tắt: để "tắt"
+// và "bị chặn" trông y hệt nhau.
 //
-// `req.socket.remoteAddress`, KHÔNG phải `req.ip`: app không bật `trust proxy`
-// nên hai cái hiện trùng nhau, nhưng ai đó bật nó lên sau này thì `req.ip` sẽ
-// đọc từ X-Forwarded-For — tức người gọi tự khai mình là 127.0.0.1.
+// `req.socket.remoteAddress`, KHÔNG phải `req.ip`: server.js bật `trust proxy`
+// (để dashboard đếm lần đăng nhập sai theo IP thật sau Caddy), nên `req.ip` đọc
+// từ X-Forwarded-For — tức người gọi tự khai mình là 127.0.0.1.
 
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const PROXY_HEADERS = ['x-forwarded-for', 'forwarded', 'x-real-ip', 'x-forwarded-host', 'x-forwarded-proto'];
@@ -354,27 +347,39 @@ export function buildAdminRouter() {
     (err, _req, res, _next) => res.status(400).json({ error: `Body không phải JSON hợp lệ: ${err.message}` }),
   );
 
-  // /admin/refresh giữ NGUYÊN hành vi cũ: mở ra internet (dashboard Vercel gọi),
-  // chỉ tồn tại khi có ADMIN_TOKEN, sai token thì 401.
-  if (!adminEnabled) return r;
-
-  r.post('/admin/refresh', express.json({ limit: '4kb' }), async (req, res) => {
-    if (!authorized(req)) return res.status(401).json({ error: 'Token quản trị không đúng.' });
-    if (running) return res.status(409).json({ error: 'Đang có một lượt gia hạn chạy — chờ nó xong.' });
-
-    const asked = Number(req.body?.hours);
-    const hours = Number.isFinite(asked) ? Math.min(Math.max(asked, 1), MAX_HOURS) : DEFAULT_HOURS;
-
-    running = true;
-    try {
-      res.json(await refreshDying(hours));
-    } catch (e) {
-      console.error('[admin] refresh:', e);
-      res.status(500).json({ error: e.message });
-    } finally {
-      running = false;
-    }
+  // Từng mở ra internet cho dashboard Vercel; nay chỉ từ loopback như hai route
+  // trên. Dashboard trong server gọi thẳng runRefresh(), không qua đây.
+  r.post('/admin/refresh', localAdmin, express.json({ limit: '4kb' }), async (req, res) => {
+    req.who = 'admin:refresh';
+    const out = await runRefresh(req.body?.hours);
+    res.status(out.status).json(out.body);
   });
 
   return r;
+}
+
+/** `x-admin-token` đúng không — nút gia hạn trên dashboard dùng (cùng ADMIN_TOKEN). */
+export const adminTokenOk = (req) => adminEnabled && authorized(req);
+
+/**
+ * Gia hạn token sắp hết, MỘT lượt tại một thời điểm. Dùng chung cho
+ * `POST /admin/refresh` và nút trên dashboard (`/dashboard/api/refresh`) — từ
+ * khi dashboard chạy cùng tiến trình, nút gọi thẳng hàm này chứ không còn đi
+ * vòng qua HTTP.
+ */
+export async function runRefresh(askedHours) {
+  if (running) return { status: 409, body: { error: 'Đang có một lượt gia hạn chạy — chờ nó xong.' } };
+
+  const asked = Number(askedHours);
+  const hours = Number.isFinite(asked) ? Math.min(Math.max(asked, 1), MAX_HOURS) : DEFAULT_HOURS;
+
+  running = true;
+  try {
+    return { status: 200, body: await refreshDying(hours) };
+  } catch (e) {
+    console.error('[admin] refresh:', e);
+    return { status: 500, body: { error: e.message } };
+  } finally {
+    running = false;
+  }
 }

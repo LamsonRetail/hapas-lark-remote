@@ -106,14 +106,129 @@ trước khi bỏ phiên — một cú nghẽn mạng không được phép gi�
 
 ## Audit
 
-Ghi sang Supabase, chung bảng `audit_logs` với client zip, phân biệt bằng cột
-`source` (`'zip'` / `'url'`). Chạy `supabase/audit-source.sql` một lần trong SQL
-Editor để có đủ cột.
+Ghi vào SQLite (`DATA_DIR/lark.db`, bảng `audit_logs`) — cùng file với sổ đăng
+ký `machines`, nằm cạnh `tokens.json` nên sao lưu thư mục `.data/` là đủ. Cột
+`source = 'url'` là server này. Ghi đồng bộ, vài micro-giây, không hàng đợi, không
+file dự phòng. `lark.db`, `lark.db-wal`, `lark.db-shm` đều 0600 (umask 077 + chmod
+lúc mở). Cần Node >= 22.13 (`node:sqlite` không cần cờ; Dockerfile tự kiểm).
 
-Chưa chạy migration thì audit **không chết**: PostgREST báo thiếu cột nào,
-`flush()` bỏ đúng cột đó rồi gửi lại. Mất một trường, không mất cả lô — trước
-khi có cơ chế này thì thiếu mỗi `error_msg` đã đủ làm rơi 100% log của bản
-remote mà nhìn bên ngoài vẫn tưởng đang ghi bình thường.
+Giữ lại: `args` (tham số thật của tool) bị xoá sau 30 ngày, dòng audit bị xoá sau
+90 ngày — việc mà trước đây pg_cron làm, nay `startMaintenance()` trong
+`src/db.js` chạy khi khởi động và mỗi 6 giờ.
+
+## Dashboard
+
+`https://<PUBLIC_URL>/dashboard` — chạy ngay trong server, đọc thẳng SQLite ở
+một worker thread (không còn Vercel, không còn Supabase, không còn trần 50.000
+dòng). Đăng nhập bằng `DASHBOARD_PASSWORD` (chưa đặt hoặc ngắn hơn 16 ký tự thì
+không có dashboard — 404); nút "Gia hạn token" còn đòi thêm `ADMIN_TOKEN`. Chi
+tiết giao diện và bảo mật: `dashboard/README.md`.
+
+## Chuyển dữ liệu cũ (một lần)
+
+```bash
+docker exec lark-mcp-remote node src/migrate-supabase.mjs --dry-run       # chỉ đếm, không ghi gì
+docker exec lark-mcp-remote node src/migrate-supabase.mjs                 # chạy thật
+docker exec lark-mcp-remote node src/migrate-supabase.mjs --spill-only    # chỉ nạp audit-spill.ndjson, bỏ Supabase
+```
+
+- Supabase: cần `SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY` trong `.env` (chỉ
+  script này đọc; xoá khỏi `.env` sau khi xong). Chỉ lấy 90 ngày gần nhất.
+- `.data/audit-spill.ndjson` (+ `.prev`): audit bản cũ dồn ra đĩa lúc Supabase
+  chết. Dòng hỏng (JSON rách, thiếu `tool_name`, mốc giờ sai — như 5 dòng ngày
+  23/11) được log số dòng + lý do và **cách ly** vào
+  `.data/audit-spill.rejected-<mốc>.ndjson`; không chặn dòng khác, không ai thử
+  lại. Chạy thật xong, file spill đổi tên thành `.imported-<mốc>`.
+- Chạy lại an toàn: dòng audit đã có bị bỏ qua; `machines` chỉ gộp mốc thời gian,
+  không kéo lùi trạng thái server đã ghi sau khi chuyển.
+
+Thư mục `supabase/` giữ nguyên làm tư liệu lịch sử.
+
+## Deploy lên VM: SQLite + dashboard trong server
+
+Các bước cho `/opt/lark-mcp-remote` (container `lark-mcp-remote`). Chạy bằng tài
+khoản `mcp-deploy` (uid 1007), có `sudo` khi cần.
+
+**1. Sao lưu `.data/`** — token, oauth, audit spill. Không có bước này thì không
+có đường lui.
+
+```bash
+cd /opt/lark-mcp-remote
+git rev-parse HEAD > ~/lark-mcp-truoc-sqlite.commit        # commit đang chạy, để quay lại
+tar czf ~/lark-mcp-data-$(date +%F-%H%M).tgz .data .env
+chmod 600 ~/lark-mcp-data-*.tgz
+```
+
+**2. Lấy mã mới và dựng lại ảnh** — cùng cách đang làm (compose ở gốc project):
+
+```bash
+git fetch origin && git checkout <commit-đã-duyệt>
+docker compose build --pull          # --pull: chắc ảnh nền node:22 >= 22.13
+```
+
+Build chết ở bước `require('node:sqlite')` nghĩa là ảnh nền quá cũ — dừng lại.
+
+**3. Đặt `DASHBOARD_PASSWORD`** (ít nhất 16 ký tự, khác `ADMIN_TOKEN`):
+
+```bash
+openssl rand -base64 24                 # sinh mật khẩu
+nano .env                               # thêm DASHBOARD_PASSWORD=…  (giữ SUPABASE_* tới hết bước 5)
+docker compose up -d
+docker logs --tail 30 lark-mcp-remote   # phải có "audit  : SQLite → …/lark.db" và "dash   : https://…/dashboard"
+```
+
+**4. Chuyển dữ liệu — dry-run trước.** Đọc số, xem các dòng `!` (dòng hỏng), rồi
+mới chạy thật:
+
+```bash
+docker exec lark-mcp-remote node src/migrate-supabase.mjs --dry-run
+docker exec lark-mcp-remote node src/migrate-supabase.mjs
+ls -la .data/        # lark.db* là -rw-------; audit-spill.ndjson đã thành .imported-…
+```
+
+Không chuyển dữ liệu Supabase thì vẫn nên nạp file spill: thêm `--spill-only`.
+
+**5. Kiểm `/dashboard`:**
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' https://mcp.hapas.vn/dashboard            # 200 (trang đăng nhập)
+curl -s -o /dev/null -w '%{http_code}\n' https://mcp.hapas.vn/dashboard/api/data   # 401
+curl -s -o /dev/null -w '%{http_code}\n' -X POST https://mcp.hapas.vn/admin/refresh  # 404 (đã đóng với bên ngoài)
+```
+
+Mở trình duyệt, đăng nhập, chọn "30 ngày": số lượt phải chạy tới hôm nay (bản
+Vercel dừng ở 19/11). Thử nút "Gia hạn token" một lần (dán `ADMIN_TOKEN`). Kiểm
+LSR Control vẫn xem/thu hồi được (`/admin/grants`, `/admin/revoke` — xem
+docs/deploy-vm.md mục 9). Xong thì xoá `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`
+khỏi `.env` rồi `docker compose up -d`.
+
+**6. Gỡ Vercel và đường `/admin/refresh` công khai:**
+
+- Tắt project dashboard trên Vercel (xoá hẳn sau vài ngày chạy ổn); xoá các biến
+  của nó: `MCP_ADMIN_TOKEN`, `MCP_SERVER_URL`, `DASHBOARD_ADMIN_TOKEN`, `SUPABASE_*`.
+- `MCP_ADMIN_TOKEN` trên Vercel chính là `ADMIN_TOKEN` của server, mà
+  `ADMIN_TOKEN` còn mở `/admin/revoke`: **đổi `ADMIN_TOKEN` mới** trong `.env`
+  rồi `docker compose up -d`. LSR Control đọc `ADMIN_TOKEN` từ `.env` lúc cần nên
+  không phải sửa gì bên đó.
+- `/admin/refresh` từ nay chỉ nhận từ loopback (404 từ ngoài) — xem mục "Nút Gia
+  hạn token" bên dưới để gọi tay.
+- Xoay service role key Supabase (hoặc tạm dừng project) khi chắc không quay lại.
+
+**7. Quay lại bản cũ** (nếu bước 3–5 hỏng):
+
+```bash
+cd /opt/lark-mcp-remote
+docker compose down
+git checkout "$(cat ~/lark-mcp-truoc-sqlite.commit)"
+tar xzf ~/lark-mcp-data-<mốc>.tgz       # trả .data và .env về đúng lúc sao lưu
+docker compose up -d --build
+```
+
+Bản cũ ghi lại Supabase + spill như trước; `lark.db` bị bỏ qua (giữ lại để thử
+lần sau). Vercel còn bật thì dashboard cũ dùng lại được ngay — vì thế **tắt chứ
+chưa xoá** project Vercel cho tới khi bản mới chạy ổn. Audit ghi vào SQLite trong
+lúc chạy bản mới sẽ không có trên Supabase. Nếu đã đổi `ADMIN_TOKEN` ở bước 6 thì
+`.env` sao lưu mang token CŨ: đặt lại token mới sau khi giải nén.
 
 ## Canary — biết Lark đổi API trước khi người dùng đâm vào
 
@@ -153,25 +268,24 @@ Dùng khi vừa dựng lại server sau một đợt tắt dài và không muố
 kế tiếp. Nó xoay token cho mọi người còn **dưới 48 giờ**, rồi gọi `lark_whoami`
 bằng token vừa nhận để chắc token thật sự dùng được.
 
-Bật bằng bốn biến — thiếu một cái là nút không hiện:
-
-| Biến | Ở đâu | Là gì |
-|---|---|---|
-| `ADMIN_TOKEN` | `.env` của server | Chưa đặt thì `POST /admin/refresh` **không tồn tại** (404). Cũng là token của `GET /admin/grants` / `POST /admin/revoke` — hai route này chỉ nhận từ loopback trong container (LSR Control gọi qua `docker exec`), xem [docs/technical.md](docs/technical.md) mục "Thu hồi truy cập" |
-| `MCP_ADMIN_TOKEN` | Vercel | Đúng bằng `ADMIN_TOKEN` ở trên |
-| `MCP_SERVER_URL` | Vercel | Bằng `PUBLIC_URL` của server |
-| `DASHBOARD_ADMIN_TOKEN` | Vercel | Token người vận hành dán tay trên trang |
+| Biến (`.env` của server) | Là gì |
+|---|---|
+| `DASHBOARD_PASSWORD` | Mật khẩu xem dashboard. Chưa đặt / ngắn hơn 16 ký tự → không có `/dashboard` |
+| `ADMIN_TOKEN` | Nút gia hạn đòi thêm token này (người vận hành dán tay, giữ trong localStorage). Cũng là token của `GET /admin/grants`, `POST /admin/revoke`, `POST /admin/refresh` — cả ba chỉ nhận từ loopback trong container (LSR Control gọi qua `docker exec`), xem [docs/technical.md](docs/technical.md) mục "Thu hồi truy cập" |
 
 Sinh token: `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`.
 
-Trình duyệt **không bao giờ** giữ `MCP_ADMIN_TOKEN`: trang gửi
-`DASHBOARD_ADMIN_TOKEN` tới `/api/refresh` trên Vercel, chỉ hàm đó gọi sang server.
-Chi tiết và lý do mở lại một đường ghi ra internet: [docs/technical.md](docs/technical.md), mục 5.
+Không còn `MCP_ADMIN_TOKEN` / `MCP_SERVER_URL` / `DASHBOARD_ADMIN_TOKEN` trên
+Vercel: nút gọi `POST /dashboard/api/refresh` ngay trong server.
 
-Gọi thẳng không qua trang:
+Gọi thẳng không qua trang — chỉ từ trong container. `.env` do server tự nạp chứ
+không vào môi trường container, nên đọc token trên host rồi đưa qua stdin (không
+lộ trên dòng lệnh):
 
 ```bash
-curl -X POST -H "x-admin-token: $ADMIN_TOKEN" -H "content-type: application/json"   -d '{"hours":48}' https://<PUBLIC_URL>/admin/refresh
+cd /opt/lark-mcp-remote
+grep '^ADMIN_TOKEN=' .env | cut -d= -f2- | tr -d '"' | docker exec -i lark-mcp-remote sh -c \
+  'curl -s -X POST -H "x-admin-token: $(cat)" -H "content-type: application/json" -d "{\"hours\":48}" http://127.0.0.1:8787/admin/refresh'
 ```
 
 ## Còn thiếu
@@ -179,7 +293,7 @@ curl -X POST -H "x-admin-token: $ADMIN_TOKEN" -H "content-type: application/json
 - Server vẫn chạy trên một máy Windows. Muốn hết phụ thuộc máy đó thì phải
   đóng gói Docker + deploy (Fly.io/VPS) — khi ấy nhớ pin đúng **một** instance,
   vì khoá chống refresh-token-dùng-hai-lần là mutex trong tiến trình.
-- Đổi token store từ file sang Supabase khi chạy nhiều instance
+- Đổi token store từ file sang một kho dùng chung khi chạy nhiều instance
 - Diff **endpoint** với bản zip, không chỉ diff tên tool. Spec bóc từ
   `lark-cli --dry-run`; zip cập nhật endpoint theo Lark mà remote thì không,
   hiện chưa có gì phát hiện ra.

@@ -5,9 +5,9 @@ import { localDay, localHour } from './range.mjs';
 /**
  * Gộp hàng audit_logs thô theo MỘT cột.
  *
- * Tách khỏi api/explore.js vì có hai nơi gọi — hàm serverless trên Vercel và
- * build.mjs (nướng số vào bản preview tĩnh). Cùng lý do computeDashboard tồn
- * tại tách khỏi api/data.js: hai bản dashboard cùng tên mà tính riêng thì sớm
+ * Tách riêng vì có hai nơi gọi — dashboard trong server (queries.mjs, chạy ở
+ * worker) và build.mjs (nướng số vào bản preview tĩnh). Cùng lý do
+ * computeDashboard tồn tại: hai bản dashboard cùng tên mà tính riêng thì sớm
  * muộn cho hai con số khác nhau, và không ai biết bên nào đúng.
  */
 
@@ -63,38 +63,15 @@ export const SKIP_CLIENTS = new Set(['local-admin', 'canary', 'revoke-test-a']);
 export const EXPLORE_COLS = ['created_at', 'tool_name', 'user_name', 'client_id', 'ok', 'duration_ms', 'lark_code', 'source', 'args', 'client_app', 'result_chars'];
 
 /**
- * Cột SINH SAU, có thể chưa tồn tại trên Supabase.
- *
- * Schema luôn đi sau code: `client_app` cần audit-client-app.sql, `result_chars`
- * cần audit-result-chars.sql. PostgREST KHÔNG bỏ qua cột lạ trong `select` —
- * nó trả 400 và cả endpoint chết theo 502.
- *
- * Bên đọc thử lần lượt bỏ từng cột trong danh sách này. Mất một cột (biểu đồ
- * ngữ cảnh trống) còn hơn mất cả trang.
- */
-export const OPTIONAL_COLS = ['result_chars', 'client_app'];
-
-/** Danh sách cột để thử lần lượt: đủ trước, rồi bỏ dần cột sinh sau. */
-export function colAttempts(base = EXPLORE_COLS) {
-  const out = [base];
-  let cur = base;
-  for (const c of OPTIONAL_COLS) {
-    cur = cur.filter((x) => x !== c);
-    out.push(cur);
-  }
-  return out;
-}
-
-/**
  * Gộp theo NHIỀU cột trong một lượt.
  *
- * Vì sao đáng tách ra: việc đắt tiền ở đây là ĐỌC hàng từ Supabase và tính
+ * Vì sao đáng tách ra: việc đắt tiền ở đây là ĐỌC hàng từ kho và tính
  * `impactedSet` — gộp thêm một cột nữa chỉ là một vòng lặp trên tập đã nằm sẵn
  * trong bộ nhớ. Trang mới bày 8 biểu đồ cùng lúc; gọi 8 lượt thì mỗi lượt đọc
  * lại toàn bộ hàng, tức trả giá đọc 8 lần cho cùng một tập dữ liệu.
  *
- * Chuyện này không phải tối ưu sớm: Supabase vừa bị khoá vì `exceed_egress_quota`
- * ở mức 344% hạn mức, và dashboard chính là bên đọc nhiều nhất.
+ * Thời Supabase, chính dashboard đọc nhiều nhất và làm dự án bị khoá vì
+ * `exceed_egress_quota`; với SQLite, đọc lại vẫn là vài giây chặn worker.
  */
 export function aggregateMany({ rows, dims, include = 'tools', user = '', app = '', tool = '' }) {
   const list = dims.map((k) => {

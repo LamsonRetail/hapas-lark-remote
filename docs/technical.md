@@ -25,7 +25,7 @@ flowchart LR
   end
 
   LARK["Lark Open API<br/>open.larksuite.com"]
-  SB[("Supabase<br/>audit_logs · machines")]
+  SB[("SQLite .data/lark.db<br/>audit_logs · machines")]
 
   C1 -->|bearer| MCP
   C2 -->|bearer| MCP
@@ -34,7 +34,7 @@ flowchart LR
   OA --> ST
   MCP --> TL
   TL -->|token của CHÍNH người gọi| LARK
-  MCP -.->|ghi nền, không chặn| SB
+  MCP -.->|ghi đồng bộ, lỗi không chặn tool| SB
   ST -.-> TL
 ```
 
@@ -134,11 +134,12 @@ hapas-lark-remote/
 │  ├─ lark-auth.js        device flow với Lark + getValidAccessToken (qua khoá)
 │  ├─ lark.js             larkApi/fetchRetry, stripInstructions, bot token
 │  ├─ store.js            token store mã hoá + withUserLock  ← đổi sang DB thì sửa ở đây
-│  ├─ supabase.js         URL + service key + sbFetch, dùng chung
-│  ├─ audit.js            gom lô, bắn nền, tự bỏ cột schema chưa có + auditAuth
+│  ├─ db.js               SQLite (node:sqlite) DATA_DIR/lark.db: audit_logs + machines, dọn dẹp 30/90 ngày
+│  ├─ audit.js            ghi audit (đồng bộ, lỗi chỉ log) + auditAuth
 │  ├─ machines.js         ghi danh tính người dùng remote vào bảng machines
-│  ├─ admin.js            POST /admin/refresh — gia hạn token cho người sắp hết
-│  │                      GET /admin/grants, POST /admin/revoke — chỉ từ loopback (LSR Control)
+│  ├─ admin.js            GET /admin/grants, POST /admin/revoke, POST /admin/refresh — chỉ từ loopback
+│  ├─ dashboard.js        /dashboard: đăng nhập DASHBOARD_PASSWORD, API số liệu (qua worker), nút gia hạn
+│  ├─ migrate-supabase.mjs  chuyển dữ liệu Supabase + audit-spill cũ sang SQLite, một lần
 │  ├─ canary.js           9 probe đọc + 3 probe ghi mỗi giờ, DM khi hỏng
 │  ├─ canary-write.js     probe ghi: ghi → đọc lại đối chiếu → dọn sạch
 │  ├─ keepalive.js        xoay token 12h/lượt để phiên Lark không rụng sau 7 ngày
@@ -154,12 +155,14 @@ hapas-lark-remote/
 ├─ test/
 │  ├─ e2e.js              đúng luồng Claude: register → authorize → token → gọi tool
 │  ├─ refresh-race.js     ép token hết hạn + nhiều call ập vào cùng lúc
-│  ├─ admin-local.js      /admin/grants + /admin/revoke, offline (npm run test:admin)
+│  ├─ admin-local.js      /admin/grants + /admin/revoke + /admin/refresh, offline (npm run test:admin)
+│  ├─ sqlite-audit.js     ghi/đọc/gộp/dọn audit SQLite (npm run test:sqlite)
+│  ├─ dashboard-auth.js   đăng nhập, cookie, CSRF, gia hạn cần ADMIN_TOKEN
+│  ├─ migrate-supabase.js dry-run, chạy lại, cách ly dòng spill hỏng
 │  └─ parity-check.js     đối chiếu bộ tool với bản zip
 │
-├─ supabase/
-│  ├─ audit-source.sql    cột source ('zip' | 'url') cho audit_logs
-│  └─ machines-remote.sql cột user_id + channel='mcp remote' cho machines
+├─ dashboard/            trang /dashboard: template, phép tính, worker (xem dashboard/README.md)
+├─ supabase/              LỊCH SỬ — schema thời Supabase, server không còn dùng
 └─ docs/technical.md      (file này)
 ```
 
@@ -209,17 +212,13 @@ Mỗi tool phải nằm trong đúng một nhóm ở [hints.js](../src/tools/hin
 `keepalive` xoay token cho mọi người mỗi 12h, nên bình thường không ai chạm ngưỡng. Nút này cho đường **chạy tay** khi vừa dựng lại server sau một đợt tắt dài và không muốn đợi lượt kế tiếp:
 
 ```
-trình duyệt ──DASHBOARD_ADMIN_TOKEN──▶ /api/refresh (Vercel)
-                                          │ MCP_ADMIN_TOKEN
+trình duyệt ──cookie DASHBOARD_PASSWORD + x-admin-token (ADMIN_TOKEN)──▶ POST /dashboard/api/refresh
+                                          │ cùng tiến trình
                                           ▼
-                          POST /admin/refresh (server MCP)
-                                          │
-                       forceRefresh ─▶ lark_whoami ─▶ publishTokenExpiry
+                       runRefresh(): forceRefresh ─▶ lark_whoami ─▶ publishTokenExpiry
 ```
 
-**Hai token, hai lớp.** Trình duyệt không bao giờ giữ token của server: nó gửi `DASHBOARD_ADMIN_TOKEN` (người vận hành dán tay, nằm trong localStorage) tới hàm serverless, và chỉ hàm đó biết `MCP_ADMIN_TOKEN`. Đổi lại được thêm một thứ miễn phí: không phải dựng CORS trên server MCP.
-
-**Vì sao mở lại một đường ghi ra internet**, sau khi [oauth-as.js](../src/oauth-as.js) đã bỏ `/admin/revoke` đúng vì lý do này: blast radius khác hẳn. Thu hồi là phá được phiên của người khác; gia hạn thì tệ nhất chỉ làm đúng việc `keepalive` vẫn tự làm mỗi 12h. Kẻ có token cũng không đọc được dữ liệu của ai, không thu hồi được của ai, không cắm thêm connector nào. Chưa đặt `ADMIN_TOKEN` thì route **không tồn tại** (404, không phải 401), và mỗi lúc chỉ một lượt chạy — bấm mười lần thì chín lần nhận 409.
+**Không còn đường ghi mở ra internet riêng.** Thời dashboard ở Vercel, `/admin/refresh` phải mở ra ngoài để hàm serverless gọi sang bằng `MCP_ADMIN_TOKEN`. Dashboard giờ chạy trong server nên nút gọi thẳng `runRefresh()`; `/admin/refresh` về chung ba lớp chặn loopback với `/admin/grants` và `/admin/revoke` (404 từ ngoài). Nút đòi cả đăng nhập dashboard lẫn `ADMIN_TOKEN`, POST phải cùng nguồn, và mỗi lúc chỉ một lượt chạy — bấm mười lần thì chín lần nhận 409. Gia hạn tệ nhất chỉ làm đúng việc `keepalive` vẫn tự làm mỗi 12h.
 
 **`forceRefresh`, không phải đường tool call thường.** Cửa sổ 7 ngày chỉ trượt khi ta thật sự gọi token endpoint. Access token sống 2 tiếng, nên gọi `lark_whoami` ngay sau một lượt keepalive sẽ dùng lại token còn hạn và **không xoay gì cả** — nút sẽ báo thành công trong khi hạn đứng nguyên. Xoay trước, rồi mới `whoami` bằng token vừa nhận: token endpoint trả 200 mà token không dùng được là chuyện có thật, và đó đúng là thứ phải biết trước khi báo với cả phòng là đã gia hạn.
 
@@ -227,7 +226,7 @@ trình duyệt ──DASHBOARD_ADMIN_TOKEN──▶ /api/refresh (Vercel)
 
 ### Cột "Token còn" từng nói dối
 
-`machines.token_expires_at` là chỗ DUY NHẤT dashboard nhìn thấy được hạn refresh token — hạn thật nằm trong `tokens.json` mã hoá trên máy chủ, Supabase không có đường nào chạm tới. Nhưng cột đó chỉ được ghi lúc có **sự kiện auth hoặc tool call**, nên với ai nghỉ vài ngày thì nó đứng lại ở ảnh chụp cũ.
+`machines.token_expires_at` là chỗ DUY NHẤT dashboard nhìn thấy được hạn refresh token — hạn thật nằm trong `tokens.json` mã hoá trên máy chủ, không bảng nào khác chạm tới. Nhưng cột đó chỉ được ghi lúc có **sự kiện auth hoặc tool call**, nên với ai nghỉ vài ngày thì nó đứng lại ở ảnh chụp cũ.
 
 Chiều 23/08/2026 dashboard hiện 7 người "còn 10–41h" trong khi keepalive vừa xoay token cho cả 39 người và store ghi 168h cho tất cả. Con số duy nhất trên trang đòi hành động **trước** khi hỏng lại là con số sai — và sai về phía báo động giả, nên lần báo động thật sẽ bị bỏ qua cùng với nó.
 
@@ -235,19 +234,21 @@ Vì vậy `publishTokenExpiry()` được gọi từ **mọi** đường xoay to
 
 Hệ quả cần nhớ khi đọc trang: ngưỡng "dưới 48h" của nút là ngưỡng của **server** (đọc store), còn cột trên bảng đọc `machines`. Nút có thể trả về "không ai dưới 48 giờ" trong khi bảng đang hiện mấy dòng đỏ — lúc đó tin server, và bảng sẽ đúng ngay sau khi nó ghi hạn mới.
 
-### Ba thứ ghi vào Supabase
+### Ba thứ ghi vào SQLite
 
 ```mermaid
 flowchart LR
   T["mỗi tool call"] --> A["audit_logs<br/>source='url'"]
   T --> M["machines<br/>channel='mcp remote'<br/>(throttle 5 phút)"]
   O["phát bearer<br/>(đăng nhập / xoay token)"] --> M
-  R["/revoke · revoke.js"] --> M2["machines<br/>status='revoked'"]
+  R["/admin/revoke"] --> M2["machines<br/>status='revoked'"]
 ```
 
-**audit_logs** — chung bảng với client zip, phân biệt bằng `source`. Gom lô 25 bản ghi hoặc 5 giây, bắn nền: tool call không bao giờ chờ audit, và audit chết thì tool vẫn chạy.
+Một file `DATA_DIR/lark.db` (WAL; `lark.db`, `-wal`, `-shm` đều 0600). Trước 12/2026 là Supabase; dữ liệu cũ chuyển bằng `src/migrate-supabase.mjs` (README, mục "Chuyển dữ liệu cũ").
 
-> **Thiếu cột thì bỏ cột, đừng bỏ cả lô.** PostgREST từ chối nguyên lô khi payload có cột bảng chưa có. Đã mất trắng 100% log của bản remote vì thiếu mỗi `error_msg` — nhìn bên ngoài vẫn tưởng đang ghi bình thường. Giờ `flush()` đọc tên cột trong thông báo lỗi, bỏ đúng cột đó rồi gửi lại, và quên sau 30 phút để tự phục hồi khi migration đã chạy. [machines.js](../src/machines.js) làm y hệt cho `user_id` và `channel`.
+**audit_logs** — ghi đồng bộ từng dòng, vài micro-giây: không hàng đợi, không file dự phòng. Mọi dòng đi qua `normalizeAuditRow` (bỏ NUL, ép kiểu, chuẩn hoá `created_at` về ISO UTC mili-giây); ghi hỏng thì chỉ log, tool vẫn chạy. `args` bị xoá sau 30 ngày, dòng sau 90 ngày (`maintenance()`, mỗi 6 giờ).
+
+> **Bài học từ bản Supabase:** lô ghi hỏng vì một dòng xấu (thiếu cột, byte NUL) từng làm mất trắng log, và file `audit-spill.ndjson` từng kẹt mãi vì 5 dòng hỏng ngày 23/11 được thử lại theo lô vô hạn. Bản SQLite kiểm từng dòng trước khi ghi, và không có vòng thử lại nào.
 
 **machines** — mỗi dòng là một cặp *(người, chỗ cắm)*, `machine_id = 'url-' + sha256(openId|clientId)`. Server chỉ nhận HTTP request nên **không** biết máy của người gọi: `hostname`/`os` để NULL thật thà. Thu hồi thì đặt `status='revoked'`, **không xoá dòng** — mất `installed_at` là mất lịch sử "ai từng cắm cái gì, từ khi nào".
 
@@ -311,7 +312,7 @@ Refresh **thành công** thì không ghi: mỗi 2 tiếng một lượt cho mỗ
 
 > **Điểm mù còn lại:** bảng audit chỉ thấy những gì **đã qua** được cửa xác thực. `denied` vá được phần lớn, nhưng lúc hỏng nặng nhất — không ai nối vào được — im lặng và khoẻ mạnh vẫn trông khá giống nhau. Nhịp tim của canary và keepalive là thứ phân biệt hai trạng thái đó.
 
-[supabase/rollup.sql](../supabase/rollup.sql) gom `audit_logs` thành `audit_daily` + `audit_daily_errors` mỗi đêm bằng pg_cron, **giữ mãi mãi**. Job dọn 90 ngày xoá dữ liệu thô, nên không có rollup thì mọi biểu đồ dài hơn 3 tháng tự rỗng dần mà không báo gì. Job gom lại **3 ngày** mỗi đêm để bỏ lỡ một đêm thì đêm sau tự vá.
+*(Lịch sử, thời Supabase — SQLite không có rollup; dashboard gộp thẳng từ dòng thô trong 90 ngày giữ lại.)* [supabase/rollup.sql](../supabase/rollup.sql) gom `audit_logs` thành `audit_daily` + `audit_daily_errors` mỗi đêm bằng pg_cron, **giữ mãi mãi**. Job dọn 90 ngày xoá dữ liệu thô, nên không có rollup thì mọi biểu đồ dài hơn 3 tháng tự rỗng dần mà không báo gì. Job gom lại **3 ngày** mỗi đêm để bỏ lỡ một đêm thì đêm sau tự vá.
 
 Ngày tính theo **giờ Việt Nam**, không phải UTC: pg_cron chạy theo UTC, để nguyên thì "hôm nay" trên dashboard lệch 7 tiếng so với "hôm nay" của người đọc — số vẫn đúng nhưng luôn trả lời sai câu hỏi được hỏi.
 
@@ -368,7 +369,10 @@ Mọi đường cùng ngữ nghĩa (`revokeGrant`): bỏ hết bearer của ch�
 | `CANARY_OPEN_ID` | Chạy canary dưới danh nghĩa user này — phải là người đã đăng nhập |
 | `CANARY_ALERT_OPEN_ID` | Ai nhận DM cảnh báo. Mặc định là `CANARY_OPEN_ID` |
 | `CANARY_WRITE` | `1` (mặc định) = có probe ghi; `0` = chỉ đọc |
-| `SUPABASE_URL` | Nhận cả URL đầy đủ lẫn Reference ID |
+| `DASHBOARD_PASSWORD` | Mật khẩu `/dashboard`. Trống hoặc < 16 ký tự = không có dashboard |
+| `ADMIN_TOKEN` | Token của `/admin/*` (chỉ loopback) và của nút gia hạn trên dashboard |
+| `DASHBOARD_WORKER_MB` | Trần bộ nhớ worker tính số dashboard, mặc định 3072 |
+| `SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY` | CHỈ `migrate-supabase.mjs` đọc, một lần. Server không dùng |
 
 ---
 
@@ -408,7 +412,7 @@ Cả sáu tìm ra bằng cách đối chiếu tay với `lark-cli --dry-run`. **
 - **Diff endpoint với bản zip, không chỉ diff tên tool.** `parity-check` hiện chỉ so tên. Zip cập nhật endpoint theo Lark mà remote thì không — đó là gốc của cả 6 lỗi ở mục 7. Probe ghi của canary chặn được lớp lỗi này *sau khi* nó xảy ra; diff endpoint sẽ chặn *trước*.
 - **Độ phủ tool.** Tính tới 11/08/2026: **30/61** tool từng chạy thành công qua bản remote; 31 tool còn lại chưa được gọi lần nào. Đếm lại: `select count(distinct tool_name) from audit_logs where source='url' and ok`.
 - **Server vẫn chạy trên một máy Windows.** Máy ngủ hoặc chưa ai đăng nhập là cả công ty mất kết nối. Muốn hết phụ thuộc thì phải deploy, và nhớ pin đúng **một** instance (xem mục 3).
-- **Token store còn là file.** Đổi sang Supabase chỉ cần thay `readAll`/`writeAll` trong `store.js`, nhưng khoá per-user phải chuyển xuống DB cùng lúc.
+- **Token store còn là file.** Đổi sang một DB dùng chung chỉ cần thay `readAll`/`writeAll` trong `store.js`, nhưng khoá per-user phải chuyển xuống DB cùng lúc.
 - **`/authorize` luôn mở device flow mới**, kể cả khi user đã đăng nhập trước đó — server không biết ai đang mở trình duyệt. Đặt cookie sau lần đăng nhập đầu sẽ bỏ được bước duyệt lại trên Lark.
 - **`oauth.json` chỉ phình.** Mỗi lần thêm connector là một client DCR mới, không có cơ chế dọn client không còn token.
 - **Không có tool tạo Base, tạo trường Base, tạo sự kiện lịch.** Scope đã có, chỉ thiếu tool — tạm dùng `lark_api_call`.
