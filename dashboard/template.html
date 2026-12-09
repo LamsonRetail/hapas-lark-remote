@@ -623,7 +623,7 @@
 
   // ── Lịch chọn khoảng ────────────────────────────────────────────────────
   /**
-   * Lịch tự vẽ, không thư viện: CSP của Vercel chặn host ngoài, và bản
+   * Lịch tự vẽ, không thư viện: CSP của /dashboard chặn host ngoài, và bản
    * preview.html phải mở được như một file rời không mạng.
    *
    * Nó ĐỨNG CẠNH các mốc sẵn chứ không thay chúng. "30 ngày" là một cú bấm;
@@ -1238,6 +1238,8 @@
 
   const getJson = async (url) => {
     const r = await fetch(url, { cache: 'no-store' });
+    // Phiên đăng nhập hết hạn (12 giờ) → tải lại trang để hiện ô mật khẩu.
+    if (r.status === 401 && !STATIC) { location.reload(); throw new Error('Phiên đăng nhập đã hết hạn.'); }
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status);
     return j;
@@ -1248,7 +1250,7 @@
   const busy = (on) => $('wrap').classList.toggle('busy', on);
 
   async function loadTop() {
-    DATA = await getJson('/api/data?' + filterQuery());
+    DATA = await getJson('/dashboard/api/data?' + filterQuery());
     /**
      * Máy chủ đã sửa khoảng (URL dán tay đòi 2 năm chẳng hạn) thì SỬA LUÔN
      * trạng thái trang cho khớp. Không đồng bộ lại thì trang cứ đề nghị một
@@ -1276,9 +1278,9 @@
        *
        * Đo trên dữ liệu thật (7 ngày, 1233 lượt): gộp 6 chiều một lượt mất
        * 0,70s, còn gọi 6 lượt riêng mất 2,51s — vì mỗi lượt đọc lại TOÀN BỘ
-       * hàng từ Supabase. Việc đắt là đọc, không phải gộp.
+       * hàng từ kho. Việc đắt là đọc, không phải gộp.
        */
-      PANELS = await getJson(`/api/explore?dims=${PANEL_DIMS.join(',')}&` + filterQuery());
+      PANELS = await getJson(`/dashboard/api/explore?dims=${PANEL_DIMS.join(',')}&` + filterQuery());
       drawPanels();
       drawToolTable();
     } catch (e) {
@@ -1377,7 +1379,7 @@
    *
    * Cột "Token còn" là con số duy nhất trên trang đòi hành động TRƯỚC khi hỏng,
    * mà tới giờ hành động duy nhất là SSH vào máy chủ chạy `npm run keepalive`.
-   * Nút này đi đúng đường đó: /api/refresh (Vercel) → /admin/refresh (server) →
+   * Nút này đi đúng đường đó: /dashboard/api/refresh (cùng tiến trình với server) →
    * xoay token thật rồi gọi `lark_whoami` bằng token vừa nhận.
    *
    * Ngưỡng 48h là ngưỡng của SERVER, không phải của trang: server đọc hạn thật
@@ -1391,7 +1393,7 @@
   /** Token chỉ sống trong localStorage của người vận hành, KHÔNG nướng vào trang. */
   function adminToken() {
     const t = (localStorage.getItem(TOKEN_KEY) || '').trim()
-      || (prompt('Token quản trị (DASHBOARD_ADMIN_TOKEN):') || '').trim();
+      || (prompt('Token quản trị (ADMIN_TOKEN của server):') || '').trim();
     if (t) localStorage.setItem(TOKEN_KEY, t);
     return t;
   }
@@ -1418,7 +1420,7 @@
     btn.textContent = 'Đang gia hạn…';
     renewNote('Đang gọi máy chủ — chờ tối đa một phút.', 'ink-3');
     try {
-      const r = await fetch('/api/refresh', {
+      const r = await fetch('/dashboard/api/refresh', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-admin-token': token },
         body: JSON.stringify({ hours: RENEW_HOURS }),
@@ -1518,8 +1520,8 @@
 
     setInterval(() => {
       // Tab ẩn thì KHÔNG poll. Một trang để nền (chuyển tab, thu nhỏ) vẫn poll
-      // đều là nguồn đốt egress lớn nhất mà không ai nhìn — đúng thứ đã làm
-      // Supabase vượt hạn mức. Quay lại tab sẽ nạp ngay qua listener bên dưới.
+      // đều là tải vô ích lớn nhất mà không ai nhìn (thời Supabase, chính nó
+      // làm vượt hạn mức egress). Quay lại tab sẽ nạp ngay qua listener bên dưới.
       if (document.hidden) return;
       // Tab hiện nhưng bỏ đó lâu không đụng tới thì cũng ngưng — nạp lại khi có
       // tương tác trở lại hoặc khi quay lại tab.

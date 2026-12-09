@@ -248,7 +248,7 @@
   font: inherit; font-size: var(--fs-4); color: var(--ink); background: var(--card);
   border: 1px solid var(--rule); border-radius: 9px; padding: 9px 34px 9px 12px; cursor: pointer;
   /* Mũi tên vẽ bằng gradient — không nhúng ảnh, không gọi ra ngoài (CSP của
-     Vercel chặn host ngoài, mà bản preview thì không có mạng để mà gọi). */
+     /dashboard chặn host ngoài, mà bản preview thì không có mạng để mà gọi). */
   appearance: none;
   background-image: linear-gradient(45deg, transparent 50%, var(--ink-3) 50%), linear-gradient(135deg, var(--ink-3) 50%, transparent 50%);
   background-position: calc(100% - 17px) 52%, calc(100% - 12px) 52%;

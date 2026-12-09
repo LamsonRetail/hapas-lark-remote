@@ -1,0 +1,11 @@
+# Không đưa bí mật / dữ liệu vào build context — Dockerfile chỉ COPY src/,
+# dashboard/, supervisor.js, nhưng build context vẫn gửi nguyên thư mục cho daemon.
+.env
+.env.*
+.data/
+node_modules/
+.git/
+# Bản preview nướng sẵn số thật (tên người, open_id) — không vào ảnh.
+dashboard/*preview.html
+dashboard/.vercel/
+.vercel/

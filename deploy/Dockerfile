@@ -2,7 +2,14 @@
 # apt, mà code thì cần >= 22 (`process.loadEnvFile` ở src/config.js:9 và
 # supervisor.js:32). Đóng gói Node vào ảnh nghĩa là KHÔNG cài Node lên host,
 # nên không đụng gì tới môi trường của lsr-platform.
+#
+# Audit/dashboard dùng `node:sqlite` (src/db.js): cần Node >= 22.13 — từ bản đó
+# KHÔNG cần cờ --experimental-sqlite. Tag `22-slim` trôi theo bản 22 mới nhất,
+# nhưng Docker dùng lại ảnh nền đã cache: build bằng `--pull` để chắc ảnh mới,
+# và bước kiểm bên dưới làm build CHẾT NGAY nếu ảnh nền quá cũ.
 FROM node:22-slim
+
+RUN node -e "require('node:sqlite'); const [a,b]=process.versions.node.split('.').map(Number); if (a===22 && b<13) { console.error('Node ' + process.version + ' < 22.13: node:sqlite cần cờ'); process.exit(1); }"
 
 WORKDIR /app
 
@@ -12,6 +19,9 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 
 COPY src/ ./src/
+# Dashboard chạy trong server (src/dashboard.js + worker dashboard/worker.mjs).
+# .dockerignore loại *preview.html (số nướng sẵn có tên thật) khỏi ảnh.
+COPY dashboard/ ./dashboard/
 COPY supervisor.js ./
 
 # curl cho HEALTHCHECK bên dưới. `--no-install-recommends` để không kéo thêm

@@ -6,11 +6,15 @@ import { buildOAuthRouter, resolveBearer } from './oauth-as.js';
 import { getValidAccessToken } from './lark-auth.js';
 import { registerTools, TOOL_COUNT } from './tools/index.js';
 import { listUsers } from './store.js';
-import { auditEnabled, auditAuth, flushAudit } from './audit.js';
+import { auditAuth, flushAudit } from './audit.js';
 import { readFile, resetFiles } from './files.js';
 import { startCanary } from './canary.js';
 import { startKeepalive } from './keepalive.js';
 import { buildAdminRouter, adminEnabled } from './admin.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { buildDashboardRouter, dashboardEnabled, stopDashboard, MIN_PASSWORD } from './dashboard.js';
+import { startMaintenance, closeDb, DB_FILE } from './db.js';
 
 /**
  * Mọi file/thư mục server ghi ra chỉ chủ sở hữu đọc được: 0600 / 0700.
@@ -32,6 +36,8 @@ resetFiles(); // file tạm của lần chạy trước không còn ai giữ lin
 
 const app = express();
 app.disable('x-powered-by');
+// Caddy đứng trước một lớp: lấy IP thật từ X-Forwarded-For (chặn dò token đăng nhập).
+app.set('trust proxy', 1);
 
 // Log truy cập — không có cái này thì không biết Claude đã gọi tới hay chưa
 app.use((req, res, next) => {
@@ -46,11 +52,11 @@ app.use((req, res, next) => {
      *
      * Mọi người dùng Claude đều hiện lên là `"Claude-User"`, nên khi một người
      * báo lỗi thì không có cách nào chỉ ra dòng nào trong log là của họ. Bảng
-     * audit có `open_id`, nhưng nó nằm ở Supabase — và ngày 03/09/2026 Supabase
-     * khoá vì hết quota egress, mất luôn khả năng chẩn đoán đúng lúc cần nhất:
+     * audit có `open_id`, nhưng nó nằm ở SQLite trên máy này; ngày 03/09/2026 bản Supabase
+     * bị khoá vì hết quota egress, mất luôn khả năng chẩn đoán đúng lúc cần nhất:
      * Nguyễn Thùy Chi báo connector không vào được mà không có gì để đối chiếu.
      *
-     * Dòng này KHÔNG phụ thuộc Supabase. Danh tính do handler giải sẵn và gắn
+     * Dòng này KHÔNG phụ thuộc kho dữ liệu. Danh tính do handler giải sẵn và gắn
      * vào `req.who`, nên không tốn thêm lần đọc đĩa nào.
      */
     const who = req.who ? ` ${req.who}` : '';
@@ -63,6 +69,9 @@ app.use(buildOAuthRouter());
 
 // Chưa đặt ADMIN_TOKEN thì router rỗng — route không tồn tại, không phải 401.
 app.use(buildAdminRouter());
+
+// Dashboard ở /dashboard — cùng tiến trình, đọc thẳng SQLite. Chưa có DASHBOARD_PASSWORD thì router rỗng.
+app.use(buildDashboardRouter());
 
 app.get('/health', (_req, res) => res.json({ ok: true, tools: TOOL_COUNT, users: listUsers().length }));
 
@@ -176,18 +185,32 @@ const server = app.listen(config.port, () => {
   console.log(`  public : ${config.publicUrl}`);
   console.log(`  tools  : ${TOOL_COUNT}`);
   console.log(`  users  : ${listUsers().length} đã đăng nhập`);
-  console.log(`  audit  : ${auditEnabled ? "Supabase → audit_logs (source='url')" : 'TẮT (thiếu SUPABASE_URL / SERVICE_ROLE_KEY)'}`);
-  console.log(`  machine: ${auditEnabled ? "Supabase → machines (machine_id 'url-*')" : 'TẮT'}`);
-  console.log(`  admin  : ${adminEnabled ? 'POST /admin/refresh (gia hạn token, cần x-admin-token); GET /admin/grants + POST /admin/revoke chỉ từ loopback' : 'TẮT (chưa đặt ADMIN_TOKEN)'}`);
+  console.log(`  audit  : SQLite → ${DB_FILE} (audit_logs, machines)`);
+  const dashPw = (process.env.DASHBOARD_PASSWORD || '').trim();
+  console.log(`  dash   : ${dashboardEnabled
+    ? `${config.publicUrl}/dashboard (đăng nhập bằng DASHBOARD_PASSWORD)`
+    : dashPw ? `TẮT (DASHBOARD_PASSWORD ngắn hơn ${MIN_PASSWORD} ký tự)` : 'TẮT (chưa đặt DASHBOARD_PASSWORD)'}`);
+  console.log(`  admin  : ${adminEnabled ? 'GET /admin/grants, POST /admin/revoke, POST /admin/refresh — chỉ từ loopback, cần x-admin-token' : 'TẮT (chưa đặt ADMIN_TOKEN)'}`);
+  // Bản Supabase dồn audit ra file này khi Supabase chết; bản SQLite KHÔNG đọc nó.
+  // Còn sót thì nhắc nạp một lần — không tự thử lại (dòng hỏng từng kẹt mãi mãi).
+  for (const f of ['audit-spill.ndjson', 'audit-spill.ndjson.prev']) {
+    if (fs.existsSync(path.join(config.dataDir, f))) {
+      console.warn(`  CHÚ Ý : còn ${f} — nạp một lần: node src/migrate-supabase.mjs --spill-only --dry-run, rồi bỏ --dry-run`);
+    }
+  }
+  startMaintenance();
   startCanary();
   startKeepalive();
 });
 
-// Tắt êm để không mất lô audit cuối cùng
+// Tắt êm: audit ghi đồng bộ nên không còn lô nào chờ; đóng worker dashboard và
+// SQLite để WAL được checkpoint gọn.
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, async () => {
     server.close();
     await flushAudit();
+    await stopDashboard().catch(() => {});
+    closeDb();
     process.exit(0);
   });
 }

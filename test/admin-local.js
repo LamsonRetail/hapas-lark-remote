@@ -1,9 +1,9 @@
 /**
- * `GET /admin/grants` và `POST /admin/revoke` — hai route chỉ nhận từ loopback.
+ * `GET /admin/grants`, `POST /admin/revoke`, `POST /admin/refresh` — chỉ nhận từ loopback.
  *
  * Chạy offline hoàn toàn: dựng server thật (`node src/server.js`) trên một
- * DATA_DIR tạm, nạp sẵn người dùng giả, và một "Supabase" giả ngay trong test
- * để bắt bản ghi audit. Không gọi Lark, không đụng .data/ thật.
+ * DATA_DIR tạm, nạp sẵn người dùng giả; audit đọc lại từ DATA_DIR/lark.db.
+ * Không gọi Lark, không đụng .data/ thật.
  *
  *   node --test test/admin-local.js
  *
@@ -16,6 +16,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
+import { DatabaseSync } from 'node:sqlite';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
@@ -30,30 +31,26 @@ const TOKEN_ENC_KEY = crypto.randomBytes(32).toString('hex');
 const ADMIN_TOKEN = crypto.randomBytes(24).toString('hex');
 const APP_SECRET = 'APP-SECRET-' + crypto.randomBytes(8).toString('hex');
 
-/** "Supabase" giả: nhận mọi thứ, giữ lại các dòng audit để test soi. */
-const auditRows = [];
-const fakeSb = http.createServer((req, res) => {
-  let body = '';
-  req.on('data', (c) => (body += c));
-  req.on('end', () => {
-    if (req.method === 'POST' && req.url.startsWith('/rest/v1/audit_logs')) {
-      try {
-        auditRows.push(...JSON.parse(body));
-      } catch {}
-    }
-    res.writeHead(201, { 'Content-Type': 'application/json' }).end('[]');
-  });
-});
-await new Promise((r) => fakeSb.listen(0, '127.0.0.1', r));
-const SB_URL = `http://127.0.0.1:${fakeSb.address().port}`;
+/**
+ * Audit nằm trong SQLite (DATA_DIR/lark.db) do server con ghi. Test mở file đó
+ * ở chế độ chỉ-đọc mỗi lần soi — WAL cho phép đọc song song với server đang ghi.
+ */
+function auditRows() {
+  const file = path.join(DATA_DIR, 'lark.db');
+  if (!fs.existsSync(file)) return [];
+  const d = new DatabaseSync(file, { readOnly: true });
+  try {
+    return d.prepare('SELECT * FROM audit_logs ORDER BY id').all().map((r) => ({ ...r, ok: r.ok === null ? null : r.ok === 1 }));
+  } finally {
+    d.close();
+  }
+}
 
 Object.assign(process.env, {
   LARK_APP_ID: 'cli_admintest',
   LARK_APP_SECRET: APP_SECRET,
   DATA_DIR,
   TOKEN_ENC_KEY,
-  SUPABASE_URL: SB_URL,
-  SUPABASE_SERVICE_ROLE_KEY: 'sb-service-key-test',
   CANARY_EVERY_MIN: '0',
   KEEPALIVE_EVERY_HOURS: '0',
 });
@@ -156,16 +153,16 @@ let srvOff; // không có ADMIN_TOKEN
 
 before(async () => {
   srv = await startServer({ ADMIN_TOKEN });
-  // Cùng DATA_DIR nhưng tắt admin; Supabase trỏ vào cổng chết để audit dồn ra
-  // đĩa — nhờ vậy kiểm được quyền của audit-spill.ndjson.
-  srvOff = await startServer({ ADMIN_TOKEN: '', SUPABASE_URL: `http://127.0.0.1:${await freePort()}` });
+  // Cùng DATA_DIR nhưng tắt admin.
+  srvOff = await startServer({ ADMIN_TOKEN: '' });
 });
 
-after(() => {
-  srv?.child.kill();
-  srvOff?.child.kill();
-  fakeSb.close();
-  fs.rmSync(DATA_DIR, { recursive: true, force: true });
+after(async () => {
+  const exited = [srv, srvOff].filter(Boolean).map((x) => new Promise((r) => { x.child.once('exit', r); x.child.kill(); }));
+  await Promise.race([Promise.all(exited), new Promise((r) => setTimeout(r, 5000))]);
+  // Windows giữ khoá file SQLite: cả con lẫn chính tiến trình test (import oauth-as → db.js) đều mở nó.
+  (await import('../src/db.js')).closeDb();
+  fs.rmSync(DATA_DIR, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
 });
 
 const H = (extra = {}) => ({ 'x-admin-token': ADMIN_TOKEN, ...extra });
@@ -198,8 +195,19 @@ test('chưa đặt ADMIN_TOKEN → 404 cho cả hai route, kể cả có gửi t
     assertHidden(await call(srvOff.base, 'GET', '/admin/grants', { headers }), 'grants khi tắt');
     assertHidden(await call(srvOff.base, 'POST', '/admin/revoke', { headers, body: { open_id: A, ai: AI } }), 'revoke khi tắt');
   }
-  // /admin/refresh vẫn như cũ: tắt thì không tồn tại
-  assert.equal((await call(srvOff.base, 'POST', '/admin/refresh', { body: {} })).status, 404);
+  // /admin/refresh: tắt thì cũng 404 như hai route kia
+  assertHidden(await call(srvOff.base, 'POST', '/admin/refresh', { body: {} }), 'refresh khi tắt');
+});
+
+test('/admin/refresh: chỉ từ loopback — sai token hay qua proxy đều 404 như grants/revoke', async () => {
+  // Từng mở ra internet cho dashboard Vercel (401 khi sai token). Nay cùng ba lớp chặn.
+  for (const headers of [{}, { 'x-admin-token': 'sai' }, H({ 'x-forwarded-for': '203.0.113.9' }), H({ forwarded: 'for=203.0.113.9' })]) {
+    assertHidden(await call(srv.base, 'POST', '/admin/refresh', { headers, body: { hours: 48 } }), 'refresh bị chặn');
+  }
+  // Đúng token từ loopback: chạy thật. Người mẫu còn 7 ngày nên không ai dưới 48h
+  // → không gọi Lark.
+  const r = await call(srv.base, 'POST', '/admin/refresh', { body: { hours: 48 } });
+  assert.equal(r.status, 200, r.text);
 });
 
 test('sai / thiếu token → 404', async () => {
@@ -358,10 +366,10 @@ test('revoke: một chỗ cắm, rồi tất cả', async () => {
 });
 
 test('revoke: ghi audit __auth.admin_revoke kèm người bấm', async () => {
-  const deadline = Date.now() + 15_000; // audit gom lô, xả mỗi 5 giây
+  const deadline = Date.now() + 15_000; // ghi đồng bộ, vòng chờ chỉ để server con kịp xử lý
   let rows = [];
   while (Date.now() < deadline) {
-    rows = auditRows.filter((r) => r.tool_name === '__auth.admin_revoke');
+    rows = auditRows().filter((r) => r.tool_name === '__auth.admin_revoke');
     if (rows.length >= 3) break;
     await new Promise((r) => setTimeout(r, 250));
   }
@@ -429,15 +437,14 @@ test('giành ghi: thu hồi + xoay token + đăng ký client cùng lúc không m
 test('quyền file: 0600 cho file, 0700 cho thư mục trong DATA_DIR', async (t) => {
   if (IS_WIN) return t.skip('Windows không có bit quyền POSIX — fs.stat luôn trả 0666/0777. Chạy lại trên Linux.');
 
-  // srvOff trỏ Supabase vào cổng chết, nên lượt bị từ chối ở /mcp sinh một
-  // dòng audit rồi dồn ra audit-spill.ndjson sau một chu kỳ xả (~5s).
+  // Một lượt bị từ chối ở /mcp sinh dòng audit → lark.db (và -wal/-shm) phải có mặt.
   await fetch(`${srvOff.base}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
-  const spill = path.join(DATA_DIR, 'audit-spill.ndjson');
+  const dbFile = path.join(DATA_DIR, 'lark.db');
   const deadline = Date.now() + 15_000;
-  while (!fs.existsSync(spill) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 250));
+  while (!fs.existsSync(dbFile) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 250));
 
   const mode = (p) => (fs.statSync(p).mode & 0o777).toString(8);
-  for (const f of ['tokens.json', 'oauth.json', 'audit-spill.ndjson']) assert.equal(mode(path.join(DATA_DIR, f)), '600', f);
+  for (const f of ['tokens.json', 'oauth.json', 'lark.db']) assert.equal(mode(path.join(DATA_DIR, f)), '600', f);
   assert.equal(mode(path.join(DATA_DIR, 'files')), '700', 'files/');
   // Mọi thứ trong DATA_DIR: không ai ngoài chủ đọc được
   for (const f of fs.readdirSync(DATA_DIR)) {

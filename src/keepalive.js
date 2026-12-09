@@ -72,7 +72,7 @@ export async function runKeepalive() {
   const newlyDead = []; // vừa mất phiên ở lượt này
   const recovered = []; // đã đăng nhập lại sau khi mất
   const netFail = []; // không hỏi được Lark — chưa kết luận gì
-  const published = []; // lệnh ghi hạn mới sang Supabase, chờ ở cuối lượt
+  const published = []; // lệnh ghi hạn mới vào bảng machines, chờ ở cuối lượt
   const deadNow = []; // ĐANG chết ở lượt này, không phải "vừa chết" — xem nhịp tim
   let alive = 0;
 
@@ -147,11 +147,11 @@ export async function runKeepalive() {
    * Chạy 2 lượt/ngày mà ghi hết là 2 dòng/ngày toàn "vẫn ổn" — nhỏ hơn cái bệnh
    * của canary nhưng cùng bản chất. Đổi lại, dòng nhịp tim này là chỗ DUY NHẤT
    * dashboard nhìn thấy được hạn refresh token: dữ liệu đó nằm trong
-   * tokens.json mã hoá trên máy chủ, Supabase không có đường nào chạm tới.
+   * tokens.json mã hoá trên máy chủ, bảng machines/audit không có đường nào khác chạm tới.
    */
   // Chờ trước khi ghi nhịp tim: dòng audit nói "39 phiên sống" mà cột đếm ngược
   // vẫn là số cũ thì hai chỗ trên cùng một trang nói hai chuyện khác nhau.
-  // allSettled — một dòng Supabase ghi hỏng không được phép làm chết cả lượt.
+  // allSettled — một dòng machines ghi hỏng không được phép làm chết cả lượt.
   if (published.length) await Promise.allSettled(published);
 
   const meta = state.__meta || {};
@@ -219,8 +219,8 @@ export function startKeepalive() {
  * Chạy tay: `npm run keepalive`. Dùng khi vừa dựng lại server sau một đợt tắt
  * dài và muốn biết ai còn ai mất NGAY, thay vì đợi lượt đầu tiên.
  *
- * Phải `flushAudit()` trước khi thoát: hàng đợi audit gom lô 5 giây, process
- * ngắn hơn thế thì dòng nhịp tim không bao giờ rời khỏi bộ nhớ.
+ * Audit giờ ghi đồng bộ vào SQLite nên `flushAudit()` không còn việc gì; giữ lời
+ * gọi cho an toàn nếu sau này audit lại gom lô.
  */
 if (process.argv[1]?.replace(/\\/g, '/').endsWith('src/keepalive.js')) {
   await runKeepalive();

@@ -12,11 +12,11 @@ bảng người · bảng số liệu nhóm
 ```
 
 Gần như chỉ ĐỌC: thao tác ghi duy nhất là nút **Gia hạn token sắp hết** cạnh tiêu
-đề bảng người — nó gọi `/api/refresh` → `/admin/refresh` trên server MCP để xoay
-token cho ai còn dưới 48h. Nút chỉ hiện khi `/api/data` báo `canRefresh`, tức là
-đã đặt đủ `DASHBOARD_ADMIN_TOKEN` + `MCP_SERVER_URL` + `MCP_ADMIN_TOKEN` trên
-Vercel. Token quản trị người vận hành dán tay, giữ trong localStorage, KHÔNG nướng
-vào trang. Thu hồi truy cập vẫn phải dùng `npm run revoke` chạy tại chỗ.
+đề bảng người — nó gọi `POST /dashboard/api/refresh`, chạy `runRefresh()` ngay
+trong server để xoay token cho ai còn dưới 48h. Nút chỉ hiện khi
+`/dashboard/api/data` báo `canRefresh`, tức server có `ADMIN_TOKEN`. Người vận
+hành dán `ADMIN_TOKEN` tay, giữ trong localStorage, KHÔNG nướng vào trang. Thu
+hồi truy cập đi qua LSR Control (`/admin/revoke`, chỉ từ loopback).
 
 Ngưỡng 48h là ngưỡng của SERVER (đọc hạn thật trong store), còn cột "Token còn"
 đọc `machines` nên có thể cũ hơn — xem `docs/technical.md`, mục "Cột Token còn
@@ -29,18 +29,19 @@ range.mjs             khoảng thời gian + ngày theo giờ VN — xem bên d�
 compute.mjs           phép tính của tầng canh gác / KPI / bảng người
 explore-schema.mjs    danh mục cột/phép đo — danh sách trắng, dùng chung API và trang
 explore-compute.mjs   phép gộp của biểu đồ
-sb.mjs                kết nối Supabase dùng chung cho api/
+data.mjs              lớp đọc SQLite (src/db.js)
+queries.mjs           hai truy vấn của trang (số tầng trên, Đào sâu) — dùng chung worker, build, test
+worker.mjs            worker thread chạy queries.mjs, để server MCP không đứng hình lúc gộp số
 template.html         toàn bộ giao diện
-build.mjs             dựng preview.html + index.html + tools.json
-dev.mjs               chạy tại chỗ BẢN ĐẦY ĐỦ — gọi thẳng api/, bộ lọc chạy thật
-api/data.js           số liệu tầng trên
-api/explore.js        gộp số theo cột được chọn
-api/refresh.js        chuyển tiếp lệnh gia hạn token sang server MCP
+build.mjs             dựng preview.html (bản tĩnh để xem bố cục)
+(đăng nhập + các endpoint /dashboard/api/{data,explore,refresh} nằm ở src/dashboard.js)
 ```
 
 `/*__DATA__*/null`, `/*__SCHEMA__*/null`, `/*__EXPLORE__*/null` và `/*__CSS__*/`
-là các chỗ cắm mà `build.mjs` thay vào. Bản tĩnh và bản Vercel gọi CHUNG
-`computeDashboard` / `aggregate` nên không bao giờ lệch số.
+là các chỗ cắm mà `build.mjs` (và `src/dashboard.js` cho bản thật) thay vào.
+Bản tĩnh và bản trong server gọi CHUNG `computeDashboard` / `aggregate` nên không
+bao giờ lệch số. Đã đối chiếu với bản Vercel cũ trên cùng dữ liệu: dưới 50.000
+dòng thì ra y hệt; trên đó bản cũ cụt (đọc tối đa 50.000 dòng), bản mới đếm đủ.
 
 ## Rê chuột KHÔNG được dựng lại DOM
 
@@ -95,11 +96,12 @@ Ba chỗ cố ý KHÔNG nghe theo bộ lọc, mỗi chỗ một lý do:
 | Danh sách người / ứng dụng trong ô chọn | Dựng trước khi lọc. Dựng sau thì chọn một người xong là ô chỉ còn đúng người đó, không đổi sang ai được nữa |
 
 Trần khoảng là **180 ngày** (`MAX_RANGE_DAYS`), chặn ở phía máy chủ chứ không
-tin trang gửi lên. Cả hai endpoint đọc hàng thô theo trang 1000 dòng nối đuôi
-nhau, nên khoảng càng dài thì chuỗi round-trip càng dài — và nó sẽ hết giờ vào
-lúc bảng audit đã lớn, tức là lúc không ai còn nhớ trần này nằm ở đâu. Khoảng
-sai/quá dài không làm gãy trang: `resolveRange` kẹp biên rồi trả kèm lời giải
-thích để trang hiện ra.
+tin trang gửi lên — nhưng audit chỉ giữ **90 ngày** (`src/db.js`), nên khoảng dài
+hơn chỉ có số của 90 ngày gần nhất. Không còn trần số dòng: mỗi lượt đọc trọn cửa
+sổ từ SQLite ở worker thread. Đo trên máy dev (10k lượt/ngày): 7 ngày ~1 s,
+30 ngày ~4 s, luồng chính của server trễ tối đa ~15 ms. Kết quả giữ 30 giây cho
+mỗi bộ lọc, nên nhiều tab cùng poll chỉ tốn một lượt đọc. Khoảng sai/quá dài
+không làm gãy trang: `resolveRange` kẹp biên rồi trả kèm lời giải thích.
 
 ## Ngày cắt theo giờ Việt Nam
 
@@ -161,92 +163,30 @@ nhận HTTP request nên vốn dĩ chưa bao giờ phân biệt được hai cá
 Ứng dụng đã cắm hiện thành chip trong ô của người đó; cột "Token còn" là đếm
 ngược tới hạn refresh token 7 ngày, lấy từ `machines.token_expires_at`.
 
-Migration: `supabase/machines-dedup.sql` (thêm cột, bỏ bảng ẩn cũ), kèm khối
-gộp dòng trùng do công cụ sinh ra với giá trị tính sẵn.
+(Lịch sử: thời Supabase, `supabase/machines-dedup.sql` gộp các dòng trùng cũ.
+Bảng `machines` trong SQLite đã có khoá chính `(machine_id, app_id)`.)
 
-## Chạy tại chỗ
+## Chạy
 
-Hai cách, cho hai việc khác nhau. **Muốn thử bộ lọc thì phải dùng cách thứ hai.**
+Dashboard là một phần của server MCP: `node src/server.js` (hoặc container) rồi
+mở `/dashboard`, đăng nhập bằng `DASHBOARD_PASSWORD`. Không có bước deploy riêng, không
+còn Vercel hay Supabase; số liệu đọc thẳng `DATA_DIR/lark.db` qua `data.mjs`.
 
-### Bản đầy đủ — kiểm HÀNH VI
+Muốn một file tĩnh để xem bố cục không cần server: `npm run dashboard:preview`
+rồi mở `dashboard/preview.html` (số nướng sẵn, bộ lọc toàn cục bị khoá).
 
-```bash
-npm run dashboard
-```
+## Truy cập
 
-Build rồi mở máy chủ ở `http://localhost:4173`. Nó gọi thẳng hai hàm trong
-`api/` — **đúng** hàm Vercel gọi, đúng tham số, đúng đường đọc Supabase. Bộ lọc
-khoảng ngày / người / ứng dụng chạy thật; cái gì hỏng ở đây thì cũng hỏng y hệt
-trên bản deploy. Cần `SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY` trong `.env`.
+Trang bày tên nhân viên, `open_id` và hạn refresh token, nên `/dashboard` và mọi
+`/dashboard/api/*` đòi đăng nhập bằng `DASHBOARD_PASSWORD` (`src/dashboard.js`):
 
-Chỉ chạy tại chỗ: nó đọc service role key và mở một cổng không khoá.
-
-### Bản tĩnh — kiểm BỐ CỤC
-
-```bash
-npm run dashboard:build
-```
-
-Mở `dashboard/preview.html` — một file rời, số nướng sẵn, không cần backend,
-không cần mạng.
-
-Build nướng sẵn phép gộp cho **từng** cột nhóm, nên "Nhóm theo / Đo bằng / Kiểu
-vẽ" đổi được thật ngay trong bản tĩnh. Nhưng số chỉ nướng cho ĐÚNG một khoảng,
-nên bộ lọc toàn cục bị **khoá hẳn** (`lockGlobalFilters` trong template) kèm một
-dòng nói rõ lý do.
-
-Khoá chứ không phải để bấm rồi tự bật lại — bản đầu làm thế và kết quả đúng như
-dự đoán được: người dùng chọn ngày, thấy nó nhảy về chỗ cũ, kết luận là tính
-năng hỏng. Hoàn toàn hợp lý, vì **một cái nút bấm được là một lời hứa**. Nút
-khoá nói thật ngay từ đầu; nút tự bật lại bắt người ta tự đoán ra lý do.
-
-## Deploy Vercel
-
-Root directory = `dashboard/`. Chạy build trước để có `tools.json` +
-`index.html`, rồi commit chúng.
-
-```bash
-node dashboard/build.mjs
-```
-
-```bash
-npx.cmd vercel --prod --yes --scope hapas-tech-team --cwd dashboard
-```
-
-| Biến môi trường | Để làm gì |
-|---|---|
-| `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` | Nguồn số liệu. **Chỉ ở phía máy chủ** |
-| `LARK_APP_ID` | Hiển thị ở chân trang |
-| `DASHBOARD_ADMIN_TOKEN` | Cổng cho mọi endpoint có ghi. Người vận hành dán tay trên trang |
-| `MCP_SERVER_URL` | `PUBLIC_URL` của server MCP — `api/refresh.js` gọi sang đó |
-| `MCP_ADMIN_TOKEN` | Bằng `ADMIN_TOKEN` trong `.env` của server. **Không bao giờ** đi xuống trình duyệt |
-
-`.vercelignore` chặn `preview.html` và `.env*` khỏi gói deploy. Đừng bỏ nó:
-`.gitignore` chỉ chắn đường vào git, Vercel CLI không đọc file đó, nên thiếu
-`.vercelignore` là bản nướng sẵn (tên thật + `open_id`) nằm ở `/preview`.
-
-### Kiểm endpoint sau khi deploy
-
-`vercel curl` chỉ chuyển được **tham số truy vấn ĐẦU TIÊN** — dán nguyên URL có
-`&` vào là mọi tham số sau bị nuốt lặng lẽ, và endpoint trả về kết quả của mốc
-mặc định. Nhìn y như tính năng hỏng, mà thật ra là công cụ đo hỏng. Ép curl tự
-dựng query thì mới đúng:
-
-```bash
-npx.cmd vercel curl --scope hapas-tech-team "$URL/api/data" --get --data-urlencode "from=2026-08-13" --data-urlencode "to=2026-08-15"
-```
-
-## Trước khi mở cho người khác
-
-Trang bày ra tên nhân viên, `open_id` và hạn refresh token. Không có tầng nào
-khác che phần đọc — muốn kín thì bật Vercel Protection (Password hoặc SSO).
-
-**Cái bẫy**: mức bảo vệ mặc định của Vercel chỉ chắn **URL của từng bản deploy**
-(`…-9i3i7c6t9-….vercel.app` trả 302 về trang đăng nhập), còn **địa chỉ chính thì
-mở toang**. Đo ngày 17/08: `https://lark-mcp-dashboard.vercel.app/api/data` trả
-200 cho người lạ, kèm 16 dòng người và hạn token của 6 người.
-
-Thử bằng URL bản deploy rồi thấy 302 mà kết luận "đã khoá rồi" là kết luận sai.
-Muốn khoá thật thì đặt Vercel Authentication thành **All Deployments** (hoặc bật
-Password Protection) trong Project Settings → Deployment Protection, rồi kiểm
-lại bằng chính địa chỉ chính, ở cửa sổ ẩn danh.
+- Chưa đặt, hoặc ngắn hơn 16 ký tự → không có `/dashboard` (404). Mặc định đóng.
+- Mật khẩu so qua SHA-256 + `timingSafeEqual`. Sai 10 lần / 10 phút / IP → khoá
+  10 phút (IP thật lấy từ X-Forwarded-For của Caddy, `trust proxy = 1`).
+- Cookie `lmcp_dash = v2.<hạn>.<HMAC>`: ký bằng khoá dẫn xuất từ mật khẩu, hạn
+  12 giờ nằm trong phần được ký. `HttpOnly; Secure; SameSite=Strict; Path=/dashboard`.
+  Đổi mật khẩu = đăng xuất mọi người.
+- Mọi POST phải cùng nguồn (Sec-Fetch-Site / Origin). Trang có CSP,
+  `X-Frame-Options: DENY`, `Cache-Control: no-store`.
+- Nút "Gia hạn token" là thao tác ghi duy nhất nên còn đòi thêm `x-admin-token`
+  (= `ADMIN_TOKEN`) — người vận hành dán tay, giữ trong localStorage.

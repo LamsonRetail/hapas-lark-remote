@@ -4,12 +4,12 @@ import { localDay, resolveRange } from './range.mjs';
 /**
  * Toàn bộ phép tính của dashboard, KHÔNG phụ thuộc gì vào repo.
  *
- * Tách khỏi build.mjs vì có hai nơi gọi: bản dựng tĩnh (chạy tại chỗ, có
- * src/config.js) và hàm serverless trên Vercel (chỉ có biến môi trường). Nếu để
+ * Tách khỏi build.mjs vì có hai nơi gọi: bản preview tĩnh (build.mjs) và
+ * dashboard chạy trong server (`/dashboard`, qua dashboard/queries.mjs). Nếu để
  * mỗi bên tự tính thì hai bản dashboard cùng tên sẽ cho hai con số khác nhau —
  * và không ai biết bên nào đúng.
  *
- * Mọi phụ thuộc đi vào qua tham số: `sb(path)` gọi PostgREST, `toolNames` là
+ * Mọi phụ thuộc đi vào qua tham số: `data` là lớp đọc SQLite, `toolNames` là
  * danh sách tool hiện có.
  */
 
@@ -28,91 +28,38 @@ const quant = (s, q) => (s.length ? s[Math.min(s.length - 1, Math.floor(s.length
  * được khu "Đào sâu" ở cuối — mọi KPI phía trên vẫn là 30 ngày của tất cả mọi
  * người, mà không có gì nói ra điều đó.
  */
-export async function computeDashboard({ sb, toolNames, appId, range, user = '', app = '' }) {
+export async function computeDashboard({ data, toolNames, appId, range, user = '', app = '' }) {
   const rg = range || resolveRange({});
-  const page = async (p) => {
-    const out = [];
-    for (let off = 0; off < 50000; off += 1000) {
-      const j = await sb(`${p}&limit=1000&offset=${off}`);
-      out.push(...j);
-      if (j.length < 1000) break;
-    }
-    return out;
-  };
   const { since, until } = rg;
 
-  // Đọc THẲNG raw audit_logs trong cửa sổ — không còn qua tầng rollup. Ở quy mô
-  // này raw đủ nhẹ, và bỏ rollup thì đây là nguồn duy nhất, không lệch số.
-  // v_session_health giữ lại vì đó là chỗ DUY NHẤT có hạn refresh token (nằm
-  // trong tokens.json mã hoá, Supabase không có đường nào khác chạm tới).
   /**
-   * `token_expires_at` chỉ có sau khi chạy supabase/machines-dedup.sql.
+   * `data` là lớp truy cập dữ liệu (dashboard/data.mjs → src/db.js) — đọc thẳng
+   * SQLite, không còn HTTP/PostgREST, không còn trần 50.000 dòng. Gồm: audit,
+   * errorArgs, machines, canary, session, ingest.
    *
-   * PostgREST KHÔNG bỏ qua cột lạ trong `select` — nó trả 400 và cả trang chết
-   * theo. (Đã thử: tưởng nó bỏ qua, hoá ra không.) Nên hỏi kèm cột đó trước,
-   * hụt thì hỏi lại không kèm: mất một cột còn hơn mất cả trang. Cùng nguyên
-   * tắc với DEGRADABLE ở phía server.
+   * `args` là cột NẶNG NHẤT bảng và chỉ impact.mjs cần tới, mà cũng chỉ cho dòng
+   * LỖI. Nên lần đọc chính bỏ args; args hỏi riêng cho tập ok=false rồi khớp
+   * ngược lại theo `id`. Nó vẫn KHÔNG đi xuống trình duyệt — hàm này chỉ trả về
+   * số đã gộp.
    */
-  const MACHINE_COLS = 'machine_id,username,user_id,client_app,status,installed_at,last_seen';
-  const readMachines = async () => {
-    const q = (cols) => page(`machines?channel=eq.mcp%20remote&select=${cols}&order=last_seen.desc`);
-    try {
-      return await q(`${MACHINE_COLS},token_expires_at`);
-    } catch {
-      return q(MACHINE_COLS);
-    }
-  };
-
-  /**
-   * `client_app` cũng chỉ có sau supabase/audit-client-app.sql, và PostgREST
-   * KHÔNG bỏ qua cột lạ trong `select` — nó trả 400 và cả trang chết theo. Cùng
-   * cách xử lý với readMachines: hỏi kèm trước, hụt thì hỏi lại không kèm.
-   */
-  // `args` là cột NẶNG NHẤT bảng (tham số thô, cắt ở 2000 ký tự) và chỉ
-  // impact.mjs cần tới — mà cũng chỉ cho dòng LỖI. Kéo nó kèm cả nghìn dòng
-  // THÀNH CÔNG mỗi lượt poll chính là nguồn đốt egress đã làm vượt hạn mức
-  // Supabase. Nên select chính BỎ args; args hỏi riêng cho đúng tập ok=false ở
-  // readErrorArgs rồi khớp ngược lại. Nó vẫn KHÔNG đi xuống trình duyệt —
-  // computeDashboard chỉ trả về số đã gộp.
-  const AUDIT_COLS = 'created_at,tool_name,user_name,open_id,client_id,ok,duration_ms,lark_code,error_msg';
-  const readAudit = async () => {
-    const q = (cols) => page(
-      `audit_logs?source=eq.url&created_at=gte.${since}&created_at=lt.${until}&select=${cols}&order=created_at.asc`,
-    );
-    try {
-      return await q(`${AUDIT_COLS},client_app`);
-    } catch {
-      return q(AUDIT_COLS);
-    }
-  };
-
-  // Chỉ dòng lỗi mới cần `args` (impact.mjs xem tham số có trỏ ra ngoài Lark
-  // không). Tập này nhỏ hơn toàn cửa sổ nhiều lần — có index riêng cho ok=false.
-  const readErrorArgs = () =>
-    page(`audit_logs?source=eq.url&created_at=gte.${since}&created_at=lt.${until}&ok=eq.false&select=created_at,tool_name,open_id,args&order=created_at.asc`);
-
-  const [raw, errorArgs, machines, canaryRow, sessionRow, ingestRow] = await Promise.all([
-    readAudit(),
-    readErrorArgs(),
-    readMachines(),
-    sb('audit_logs?source=eq.url&tool_name=eq.canary_heartbeat&select=created_at,ok,args&order=created_at.desc&limit=1'),
-    sb('v_session_health?select=created_at,state&limit=1'),
+  const [raw, errorArgs, machines, canary, session, ingest] = await Promise.all([
+    data.audit({ since, until }),
+    data.errorArgs({ since, until }),
+    data.machines(),
+    data.canary(),
+    data.session(),
     /**
-     * Độ tươi đường nạp dữ liệu hỏi RIÊNG, không lấy dòng cuối của `raw`.
-     *
-     * Đây là câu "server còn đang ghi audit không", đáp án luôn tính từ BÂY GIỜ.
-     * Lấy từ `raw` là để bộ lọc đụng vào nó: chọn xem lại tuần trước thì dải
-     * canh gác đọc thành "9 ngày chưa nạp được dữ liệu" và báo đỏ — một cảnh
-     * báo giả do chính người xem vừa tự tạo ra bằng cách đổi khoảng ngày.
+     * Độ tươi đường nạp dữ liệu hỏi RIÊNG, không lấy dòng cuối của `raw`: đây là
+     * câu "server còn đang ghi audit không", đáp án luôn tính từ BÂY GIỜ. Lấy từ
+     * `raw` là để bộ lọc đụng vào nó — xem lại tuần trước sẽ báo đỏ "9 ngày chưa
+     * nạp được dữ liệu", một cảnh báo giả do chính người xem tạo ra.
      */
-    sb('audit_logs?source=eq.url&select=created_at&order=created_at.desc&limit=1'),
+    data.ingest(),
   ]);
 
-  // Gắn `args` trở lại cho dòng lỗi, khớp theo (created_at, tool_name, open_id)
-  // — created_at là mốc micro-giây của Postgres nên bộ ba này định danh đủ chắc.
-  const argKey = (r) => `${r.created_at}|${r.tool_name}|${r.open_id || ''}`;
-  const argOf = new Map(errorArgs.map((r) => [argKey(r), r.args]));
-  for (const r of raw) if (r.ok === false) r.args = argOf.get(argKey(r)) ?? null;
+  // Gắn `args` trở lại cho dòng lỗi, khớp theo `id` của dòng audit.
+  const argOf = new Map(errorArgs.map((r) => [r.id, r.args]));
+  for (const r of raw) if (r.ok === false) r.args = argOf.get(r.id) ?? null;
 
   const scope = raw.filter(
     (r) => !SKIP_CLIENTS.has(r.client_id) && !r.tool_name.startsWith('__auth.') && r.tool_name !== 'canary_heartbeat',
@@ -283,7 +230,6 @@ export async function computeDashboard({ sb, toolNames, appId, range, user = '',
     .sort((a, b) => b.calls - a.calls || String(b.seen || '').localeCompare(String(a.seen || '')));
 
   const durs = calls.map((r) => r.duration_ms).filter((x) => x != null).sort((a, b) => a - b);
-  const canary = canaryRow[0] || null;
   const parse = (s) => { try { return JSON.parse(s); } catch { return {}; } };
   const canaryArgs = canary ? parse(canary.args) : {};
 
@@ -341,9 +287,9 @@ export async function computeDashboard({ sb, toolNames, appId, range, user = '',
       // `p` (chi tiết từng probe) tách ra `canaryProbes` ở dưới — dải canh gác
       // chỉ cần hai con số tổng, không cần chở cả mảng.
       canary: canary && { at: canary.created_at, ok: canary.ok, probes: canaryArgs.probes, failing: canaryArgs.failing },
-      session: sessionRow[0] ? { at: sessionRow[0].created_at, ...sessionRow[0].state } : null,
+      session: session ? { at: session.created_at, ...session.state } : null,
       // Luôn là "dòng audit mới nhất TÍNH TỚI GIỜ", độc lập với khoảng đang xem.
-      ingest: { at: ingestRow[0] ? ingestRow[0].created_at : null },
+      ingest: { at: ingest ? ingest.created_at : null },
     },
     daily,
     tools,
