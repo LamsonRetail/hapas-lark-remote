@@ -64,7 +64,11 @@ const TENANT_KEY = (process.env.DASHBOARD_TENANT_KEY || '').trim();
 const OTHER_APP = (process.env.DASHBOARD_LARK_APP_ID || '').trim();
 const LOGIN_APP_ID = OTHER_APP || config.appId;
 const LOGIN_APP_SECRET = OTHER_APP ? (process.env.DASHBOARD_LARK_APP_SECRET || '').trim() : config.appSecret;
-if (dashboardEnabled && !LOGIN_APP_SECRET) throw new Error('Đặt DASHBOARD_LARK_APP_ID thì phải đặt cả DASHBOARD_LARK_APP_SECRET');
+// Thiếu secret thì KHÔNG ném lỗi: server MCP vẫn phải chạy cho mọi người, chỉ
+// riêng /dashboard trả 503 cho tới khi cấu hình đủ.
+export const dashboardMisconfig = dashboardEnabled && !LOGIN_APP_SECRET
+  ? 'Đã đặt DASHBOARD_LARK_APP_ID nhưng thiếu DASHBOARD_LARK_APP_SECRET'
+  : '';
 export const dashboardLoginApp = LOGIN_APP_ID;
 export const CALLBACK_PATH = '/dashboard/callback';
 
@@ -294,6 +298,10 @@ export function buildDashboardRouter() {
   if (!dashboardEnabled) return r;
 
   r.use('/dashboard', securityHeaders);
+  if (dashboardMisconfig) {
+    r.use('/dashboard', (_req, res) => res.status(503).type('html').send(shell(`<div class="e">${esc(dashboardMisconfig)} trong .env của server.</div>`)));
+    return r;
+  }
 
   r.get('/dashboard', (req, res) => {
     res.type('html').send(loggedIn(req) ? renderPage() : loginHtml());

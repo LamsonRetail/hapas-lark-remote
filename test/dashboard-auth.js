@@ -134,21 +134,23 @@ let off; // DASHBOARD=off
 let tenant; // DASHBOARD_TENANT_KEY
 let noAdmin; // không có ADMIN_TOKEN
 let other; // đăng nhập qua app Lark khác (DASHBOARD_LARK_APP_ID)
+let noSecret; // DASHBOARD_LARK_APP_ID mà quên secret
 
 before(async () => {
   await new Promise((r) => fakeLark.listen(0, '127.0.0.1', r));
   larkBase = `http://127.0.0.1:${fakeLark.address().port}`;
-  [on, off, tenant, noAdmin, other] = await Promise.all([
+  [on, off, tenant, noAdmin, other, noSecret] = await Promise.all([
     startServer({ ADMIN_TOKEN, DASHBOARD_PASSWORD: 'mat-khau-cu-khong-con-dung-0123' }),
     startServer({ ADMIN_TOKEN, DASHBOARD: 'off' }),
     startServer({ ADMIN_TOKEN, DASHBOARD_TENANT_KEY: TENANT }),
     startServer({ ADMIN_TOKEN: '' }),
     startServer({ ADMIN_TOKEN, DASHBOARD_LARK_APP_ID: OTHER_APP.id, DASHBOARD_LARK_APP_SECRET: OTHER_APP.secret }),
+    startServer({ ADMIN_TOKEN, DASHBOARD_LARK_APP_ID: OTHER_APP.id }),
   ]);
 });
 
 after(async () => {
-  const all = [on, off, tenant, noAdmin, other].filter(Boolean);
+  const all = [on, off, tenant, noAdmin, other, noSecret].filter(Boolean);
   await Promise.race([
     Promise.all(all.map((x) => new Promise((r) => { x.child.once('exit', r); x.child.kill(); }))),
     new Promise((r) => setTimeout(r, 5000)),
@@ -343,6 +345,17 @@ test('DASHBOARD_LARK_APP_ID: đăng nhập qua app khác, đổi code bằng sec
   assert.equal((await req(other, '/dashboard/api/data?preset=today', { cookie })).status, 200);
 });
 
+test('DASHBOARD_LARK_APP_ID thiếu secret: server MCP vẫn chạy, chỉ /dashboard trả 503', async () => {
+  assert.equal((await fetch(noSecret.base + '/health')).status, 200);
+  for (const p of ['/dashboard', '/dashboard/callback?code=x&state=y', '/dashboard/api/data']) {
+    const r = await req(noSecret, p);
+    assert.equal(r.status, 503, p);
+    assert.match(await r.text(), /thiếu DASHBOARD_LARK_APP_SECRET/);
+  }
+  assert.equal((await req(noSecret, '/dashboard/login', { method: 'POST' })).status, 503);
+  assert.match(noSecret.log(), /LỖI CẤU HÌNH/);
+});
+
 // ── cookie ─────────────────────────────────────────────────────────────────
 
 test('cookie bị sửa / hết hạn / tự ký hạn quá xa / ký bằng secret khác / kiểu cũ → 401', async () => {
@@ -422,7 +435,7 @@ test('callback sai dồn dập: quá 10 lần / 10 phút / IP → 429, IP khác 
 });
 
 test('log server không chứa ADMIN_TOKEN, app secret hay token Lark của người dùng', () => {
-  for (const srv of [on, off, tenant, noAdmin, other]) {
+  for (const srv of [on, off, tenant, noAdmin, other, noSecret]) {
     const log = srv.log();
     assert.ok(!log.includes(ADMIN_TOKEN), 'ADMIN_TOKEN lọt vào log');
     assert.ok(!log.includes(APP_SECRET) && !log.includes(OTHER_APP.secret), 'app secret lọt vào log');

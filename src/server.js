@@ -13,7 +13,7 @@ import { startKeepalive } from './keepalive.js';
 import { buildAdminRouter, adminEnabled } from './admin.js';
 import fs from 'node:fs';
 import path from 'node:path';
-import { buildDashboardRouter, dashboardEnabled, stopDashboard, dashboardLoginApp, CALLBACK_PATH } from './dashboard.js';
+import { buildDashboardRouter, dashboardEnabled, dashboardMisconfig, stopDashboard, dashboardLoginApp, CALLBACK_PATH } from './dashboard.js';
 import { startMaintenance, closeDb, DB_FILE } from './db.js';
 
 /**
@@ -189,6 +189,7 @@ const server = app.listen(config.port, () => {
   console.log(`  dash   : ${dashboardEnabled
     ? `${config.publicUrl}/dashboard (đăng nhập bằng Lark${process.env.DASHBOARD_TENANT_KEY ? ', khoá tenant' : ''})`
     : 'TẮT (DASHBOARD=off)'}`);
+  if (dashboardMisconfig) console.log(`  dash   : LỖI CẤU HÌNH — ${dashboardMisconfig}; /dashboard trả 503`);
   if (dashboardEnabled) {
     // Thiếu URL này trong Redirect URL của app thì Lark báo lỗi 20029 lúc đăng nhập.
     for (const u of [config.publicUrl, ...publicUrlsAlt]) {
