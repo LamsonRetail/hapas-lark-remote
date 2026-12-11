@@ -1238,7 +1238,7 @@
 
   const getJson = async (url) => {
     const r = await fetch(url, { cache: 'no-store' });
-    // Phiên đăng nhập hết hạn (12 giờ) → tải lại trang để hiện ô mật khẩu.
+    // Phiên đăng nhập hết hạn (12 giờ) → tải lại trang để hiện nút đăng nhập Lark.
     if (r.status === 401 && !STATIC) { location.reload(); throw new Error('Phiên đăng nhập đã hết hạn.'); }
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status);

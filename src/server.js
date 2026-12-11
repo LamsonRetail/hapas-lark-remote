@@ -1,7 +1,7 @@
 import express from 'express';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { config, publicUrlFor } from './config.js';
+import { config, publicUrlFor, publicUrlsAlt } from './config.js';
 import { buildOAuthRouter, resolveBearer } from './oauth-as.js';
 import { getValidAccessToken } from './lark-auth.js';
 import { registerTools, TOOL_COUNT } from './tools/index.js';
@@ -13,7 +13,7 @@ import { startKeepalive } from './keepalive.js';
 import { buildAdminRouter, adminEnabled } from './admin.js';
 import fs from 'node:fs';
 import path from 'node:path';
-import { buildDashboardRouter, dashboardEnabled, stopDashboard, MIN_PASSWORD } from './dashboard.js';
+import { buildDashboardRouter, dashboardEnabled, stopDashboard, dashboardLoginApp, CALLBACK_PATH } from './dashboard.js';
 import { startMaintenance, closeDb, DB_FILE } from './db.js';
 
 /**
@@ -70,7 +70,7 @@ app.use(buildOAuthRouter());
 // Chưa đặt ADMIN_TOKEN thì router rỗng — route không tồn tại, không phải 401.
 app.use(buildAdminRouter());
 
-// Dashboard ở /dashboard — cùng tiến trình, đọc thẳng SQLite. Chưa có DASHBOARD_PASSWORD thì router rỗng.
+// Dashboard ở /dashboard — cùng tiến trình, đọc thẳng SQLite. Đăng nhập bằng Lark; DASHBOARD=off thì router rỗng.
 app.use(buildDashboardRouter());
 
 app.get('/health', (_req, res) => res.json({ ok: true, tools: TOOL_COUNT, users: listUsers().length }));
@@ -186,10 +186,16 @@ const server = app.listen(config.port, () => {
   console.log(`  tools  : ${TOOL_COUNT}`);
   console.log(`  users  : ${listUsers().length} đã đăng nhập`);
   console.log(`  audit  : SQLite → ${DB_FILE} (audit_logs, machines)`);
-  const dashPw = (process.env.DASHBOARD_PASSWORD || '').trim();
   console.log(`  dash   : ${dashboardEnabled
-    ? `${config.publicUrl}/dashboard (đăng nhập bằng DASHBOARD_PASSWORD)`
-    : dashPw ? `TẮT (DASHBOARD_PASSWORD ngắn hơn ${MIN_PASSWORD} ký tự)` : 'TẮT (chưa đặt DASHBOARD_PASSWORD)'}`);
+    ? `${config.publicUrl}/dashboard (đăng nhập bằng Lark${process.env.DASHBOARD_TENANT_KEY ? ', khoá tenant' : ''})`
+    : 'TẮT (DASHBOARD=off)'}`);
+  if (dashboardEnabled) {
+    // Thiếu URL này trong Redirect URL của app thì Lark báo lỗi 20029 lúc đăng nhập.
+    for (const u of [config.publicUrl, ...publicUrlsAlt]) {
+      console.log(`  dash   : khai Redirect URL cho app ${dashboardLoginApp}: ${u}${CALLBACK_PATH}`);
+    }
+  }
+  if (process.env.DASHBOARD_PASSWORD) console.log('  dash   : DASHBOARD_PASSWORD không còn dùng — có thể xoá khỏi .env');
   console.log(`  admin  : ${adminEnabled ? 'GET /admin/grants, POST /admin/revoke, POST /admin/refresh — chỉ từ loopback, cần x-admin-token' : 'TẮT (chưa đặt ADMIN_TOKEN)'}`);
   // Bản Supabase dồn audit ra file này khi Supabase chết; bản SQLite KHÔNG đọc nó.
   // Còn sót thì nhắc nạp một lần — không tự thử lại (dòng hỏng từng kẹt mãi mãi).

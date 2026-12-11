@@ -120,9 +120,12 @@ Giữ lại: `args` (tham số thật của tool) bị xoá sau 30 ngày, dòng 
 
 `https://<PUBLIC_URL>/dashboard` — chạy ngay trong server, đọc thẳng SQLite ở
 một worker thread (không còn Vercel, không còn Supabase, không còn trần 50.000
-dòng). Đăng nhập bằng `DASHBOARD_PASSWORD` (chưa đặt hoặc ngắn hơn 16 ký tự thì
-không có dashboard — 404); nút "Gia hạn token" còn đòi thêm `ADMIN_TOKEN`. Chi
-tiết giao diện và bảo mật: `dashboard/README.md`.
+dòng). Đăng nhập bằng tài khoản Lark của công ty — ai trong công ty cũng xem
+được, không còn mật khẩu chung (`DASHBOARD=off` thì không có dashboard — 404);
+nút "Gia hạn token" còn đòi thêm `ADMIN_TOKEN`. **Phải khai Redirect URL**
+`<PUBLIC_URL>/dashboard/callback` trong app Lark (Developer Console → Security
+Settings) — server in đúng URL lúc khởi động. Chi tiết giao diện và bảo mật:
+`dashboard/README.md`.
 
 ## Chuyển dữ liệu cũ (một lần)
 
@@ -168,11 +171,10 @@ docker compose build --pull          # --pull: chắc ảnh nền node:22 >= 22.
 
 Build chết ở bước `require('node:sqlite')` nghĩa là ảnh nền quá cũ — dừng lại.
 
-**3. Đặt `DASHBOARD_PASSWORD`** (ít nhất 16 ký tự, khác `ADMIN_TOKEN`):
+**3. Bật lại server.** Dashboard đăng nhập bằng Lark nên không có mật khẩu nào
+cần đặt (giữ `SUPABASE_*` trong `.env` tới hết bước 5):
 
 ```bash
-openssl rand -base64 24                 # sinh mật khẩu
-nano .env                               # thêm DASHBOARD_PASSWORD=…  (giữ SUPABASE_* tới hết bước 5)
 docker compose up -d
 docker logs --tail 30 lark-mcp-remote   # phải có "audit  : SQLite → …/lark.db" và "dash   : https://…/dashboard"
 ```
@@ -270,7 +272,9 @@ bằng token vừa nhận để chắc token thật sự dùng được.
 
 | Biến (`.env` của server) | Là gì |
 |---|---|
-| `DASHBOARD_PASSWORD` | Mật khẩu xem dashboard. Chưa đặt / ngắn hơn 16 ký tự → không có `/dashboard` |
+| `DASHBOARD` | `off` → không có `/dashboard`. Mặc định bật, đăng nhập bằng Lark |
+| `DASHBOARD_TENANT_KEY` | Không bắt buộc. Đặt thì chỉ nhận tài khoản Lark có đúng `tenant_key` này |
+| `DASHBOARD_LARK_APP_ID` / `DASHBOARD_LARK_APP_SECRET` | Không bắt buộc. Đăng nhập dashboard qua app Lark khác (mặc định: `LARK_APP_ID` của server). Redirect URL `<PUBLIC_URL>/dashboard/callback` phải khai trong app dùng để đăng nhập |
 | `ADMIN_TOKEN` | Nút gia hạn đòi thêm token này (người vận hành dán tay, giữ trong localStorage). Cũng là token của `GET /admin/grants`, `POST /admin/revoke`, `POST /admin/refresh` — cả ba chỉ nhận từ loopback trong container (LSR Control gọi qua `docker exec`), xem [docs/technical.md](docs/technical.md) mục "Thu hồi truy cập" |
 
 Sinh token: `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`.

@@ -27,8 +27,11 @@ export const config = {
   domain: DOMAIN,
 
   // Device flow nằm trên HAI host khác nhau — xem port-cli-to-rest.md
-  accountsBase: DOMAIN === 'feishu' ? 'https://accounts.feishu.cn' : 'https://accounts.larksuite.com',
-  openBase: DOMAIN === 'feishu' ? 'https://open.feishu.cn' : 'https://open.larksuite.com',
+  // LARK_ACCOUNTS_BASE / LARK_OPEN_BASE chỉ để test trỏ sang Lark giả — production không đặt.
+  accountsBase: (process.env.LARK_ACCOUNTS_BASE
+    || (DOMAIN === 'feishu' ? 'https://accounts.feishu.cn' : 'https://accounts.larksuite.com')).replace(/\/$/, ''),
+  openBase: (process.env.LARK_OPEN_BASE
+    || (DOMAIN === 'feishu' ? 'https://open.feishu.cn' : 'https://open.larksuite.com')).replace(/\/$/, ''),
 
   port: Number(process.env.PORT || 8787),
   // URL công khai của server này — Claude dùng để khám phá OAuth metadata
@@ -78,6 +81,7 @@ const URL_BY_HOST = new Map(
 );
 
 export const publicHosts = [...URL_BY_HOST.keys()];
+export const publicUrlsAlt = EXTRA_URLS;
 
 /**
  * URL công khai ĐÚNG với tên miền mà request này đi vào.

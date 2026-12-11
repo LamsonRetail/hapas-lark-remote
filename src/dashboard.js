@@ -4,17 +4,21 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import express from 'express';
-import { config } from './config.js';
+import { config, publicUrlFor } from './config.js';
 import { TOOLS } from './tools/index.js';
 import { adminEnabled, adminTokenOk, runRefresh } from './admin.js';
+import { exchangeAuthCode } from './lark-auth.js';
+import { larkApi } from './lark.js';
+import { auditAuth } from './audit.js';
 import { resolveRange, DEFAULT_PRESET, MAX_RANGE_DAYS, PRESETS, TZ_MIN } from '../dashboard/range.mjs';
 import { DIMENSIONS, MEASURES, DIM_BY_KEY } from '../dashboard/explore-schema.mjs';
 
 /**
  * Dashboard chạy NGAY TRONG server MCP, ở `/dashboard` — thay bản Vercel.
  *
- *   GET  /dashboard                 trang (chưa đăng nhập thì hiện ô mật khẩu)
- *   POST /dashboard/login           đăng nhập bằng DASHBOARD_PASSWORD
+ *   GET  /dashboard                 trang (chưa đăng nhập thì hiện nút "Đăng nhập bằng Lark")
+ *   POST /dashboard/login           chuyển sang trang đăng nhập Lark (kèm state)
+ *   GET  /dashboard/callback        Lark trả code về đây → đổi token → cấp cookie phiên
  *   POST /dashboard/logout          xoá cookie
  *   GET  /dashboard/api/data        số liệu tầng trên
  *   GET  /dashboard/api/explore     gộp số theo cột được chọn
@@ -25,31 +29,48 @@ import { DIMENSIONS, MEASURES, DIM_BY_KEY } from '../dashboard/explore-schema.mj
  * server MCP đứng hình với mọi người trong lúc đó. Kết quả giữ CACHE_MS cho mỗi
  * bộ tham số: N tab cùng poll gộp còn một lượt đọc (thay cho cache edge của Vercel).
  *
- * ĐĂNG NHẬP. Trang bày tên nhân viên, `open_id` và hạn refresh token.
- *   - Mật khẩu riêng `DASHBOARD_PASSWORD` (không phải ADMIN_TOKEN). Chưa đặt,
- *     hoặc ngắn hơn MIN_PASSWORD ký tự, thì KHÔNG có /dashboard (404).
- *   - So mật khẩu qua băm SHA-256 rồi timingSafeEqual: không lộ cả nội dung lẫn
- *     độ dài qua thời gian phản hồi.
- *   - Cookie `v2.<hạn>.<HMAC>`: khoá HMAC dẫn xuất từ mật khẩu, nên mật khẩu
- *     KHÔNG nằm trong cookie, đổi mật khẩu là mọi phiên cũ mất hiệu lực, và hạn
- *     12 giờ nằm trong phần được ký — sửa hạn là chữ ký sai.
+ * ĐĂNG NHẬP BẰNG LARK. Trang bày tên nhân viên, `open_id` và hạn refresh token —
+ * ai trong công ty đăng nhập Lark được thì xem được (không còn DASHBOARD_PASSWORD).
+ *   - OAuth chuyển hướng: Lark trả về `<PUBLIC_URL>/dashboard/callback`, URL này
+ *     PHẢI có trong Redirect URL của app (Developer Console → Security Settings);
+ *     server in đúng URL cần khai lúc khởi động. Mặc định dùng app của server
+ *     (LARK_APP_ID); đặt DASHBOARD_LARK_APP_ID + DASHBOARD_LARK_APP_SECRET để
+ *     đăng nhập qua app khác.
+ *   - Chỉ xin danh tính (không scope); token Lark dùng đúng một lần để gọi
+ *     user_info rồi bỏ, KHÔNG lưu vào kho token của MCP.
+ *   - "Trong công ty" do Lark bảo đảm: app tự xây chỉ người trong tenant mới
+ *     đăng nhập được. Đặt thêm `DASHBOARD_TENANT_KEY` thì server tự so tenant_key.
+ *   - `state` ngẫu nhiên giữ trong cookie `lmcp_dash_state` (SameSite=Lax để còn
+ *     đi theo lượt Lark chuyển về), so khớp ở callback — chặn login CSRF.
+ *   - Cookie phiên `v3.<hạn>.<open_id>.<HMAC>`: khoá HMAC dẫn xuất từ
+ *     LARK_APP_SECRET; hạn 12 giờ và open_id nằm trong phần được ký.
  *   - HttpOnly + Secure + SameSite=Strict + Path=/dashboard.
  *   - POST nào cũng phải cùng nguồn (Origin / Sec-Fetch-Site) — chặn CSRF kể cả
  *     khi trình duyệt cũ bỏ qua SameSite. Gia hạn token còn đòi `x-admin-token`,
  *     một header tự đặt mà trang khác không gửi được nếu không qua CORS (server
  *     không bật CORS).
- *   - Sai quá MAX_FAILS lần trong 10 phút cho một IP thì khoá 10 phút.
+ *   - Callback hỏng / sai ADMIN_TOKEN quá MAX_FAILS lần / 10 phút thì khoá IP đó
+ *     10 phút.
+ *   - `DASHBOARD=off` thì KHÔNG có /dashboard (404).
  */
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DASH = path.join(HERE, '..', 'dashboard');
 const TOOL_NAMES = TOOLS.map((t) => t.name);
 
-const PASSWORD = (process.env.DASHBOARD_PASSWORD || '').trim();
-export const MIN_PASSWORD = 16;
-export const dashboardEnabled = PASSWORD.length >= MIN_PASSWORD;
+export const dashboardEnabled = !/^(off|0|false|no)$/i.test((process.env.DASHBOARD || '').trim());
+const TENANT_KEY = (process.env.DASHBOARD_TENANT_KEY || '').trim();
+// App Lark dùng để đăng nhập dashboard: mặc định chính app của server.
+const OTHER_APP = (process.env.DASHBOARD_LARK_APP_ID || '').trim();
+const LOGIN_APP_ID = OTHER_APP || config.appId;
+const LOGIN_APP_SECRET = OTHER_APP ? (process.env.DASHBOARD_LARK_APP_SECRET || '').trim() : config.appSecret;
+if (dashboardEnabled && !LOGIN_APP_SECRET) throw new Error('Đặt DASHBOARD_LARK_APP_ID thì phải đặt cả DASHBOARD_LARK_APP_SECRET');
+export const dashboardLoginApp = LOGIN_APP_ID;
+export const CALLBACK_PATH = '/dashboard/callback';
 
 const COOKIE = 'lmcp_dash';
+const STATE_COOKIE = 'lmcp_dash_state';
+const STATE_S = 600;
 const SESSION_MS = 12 * 3_600_000;
 const MAX_FAILS = 10;
 const FAIL_WINDOW_MS = 10 * 60_000;
@@ -59,14 +80,15 @@ const WORKER_MB = Number(process.env.DASHBOARD_WORKER_MB) || 3072;
 
 // ── phiên đăng nhập ────────────────────────────────────────────────────────
 
-const SIGN_KEY = crypto.createHmac('sha256', PASSWORD).update('lark-mcp-dashboard-session-v2').digest();
-const sign = (exp) => crypto.createHmac('sha256', SIGN_KEY).update(`v2.${exp}`).digest('base64url');
-const newSession = () => {
+const SIGN_KEY = crypto.createHmac('sha256', config.appSecret).update('lark-mcp-dashboard-session-v3').digest();
+const sign = (exp, openId) => crypto.createHmac('sha256', SIGN_KEY).update(`v3.${exp}.${openId}`).digest('base64url');
+const newSession = (openId) => {
   const exp = Date.now() + SESSION_MS;
-  return `v2.${exp}.${sign(exp)}`;
+  return `v3.${exp}.${openId}.${sign(exp, openId)}`;
 };
-const sha = (s) => crypto.createHash('sha256').update(String(s)).digest();
-const passwordOk = (given) => crypto.timingSafeEqual(sha(given), sha(PASSWORD));
+const setCookie = (name, value, maxAgeS, sameSite = 'Strict') =>
+  `${name}=${value}; Max-Age=${maxAgeS}; Path=/dashboard; HttpOnly; Secure; SameSite=${sameSite}`;
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 function cookieOf(req, name) {
   for (const part of String(req.headers.cookie || '').split(';')) {
@@ -78,15 +100,16 @@ function cookieOf(req, name) {
   return '';
 }
 
+/** open_id của người đang đăng nhập, hoặc null. */
 function loggedIn(req) {
-  const m = /^v2\.(\d{13})\.([A-Za-z0-9_-]{43})$/.exec(cookieOf(req, COOKIE));
-  if (!m) return false;
+  const m = /^v3\.(\d{13})\.(ou_[A-Za-z0-9_-]{1,80})\.([A-Za-z0-9_-]{43})$/.exec(cookieOf(req, COOKIE));
+  if (!m) return null;
   const exp = Number(m[1]);
   // Hạn đã qua, hoặc xa hơn mức server từng cấp: không nhận.
-  if (exp <= Date.now() || exp > Date.now() + SESSION_MS + 60_000) return false;
-  const want = Buffer.from(sign(exp));
-  const got = Buffer.from(m[2]);
-  return got.length === want.length && crypto.timingSafeEqual(got, want);
+  if (exp <= Date.now() || exp > Date.now() + SESSION_MS + 60_000) return null;
+  const want = Buffer.from(sign(exp, m[2]));
+  const got = Buffer.from(m[3]);
+  return got.length === want.length && crypto.timingSafeEqual(got, want) ? m[2] : null;
 }
 
 /**
@@ -106,13 +129,21 @@ function sameOrigin(req) {
   }
 }
 
-const fails = new Map();
-const recentFails = (ip) => (fails.get(ip) || []).filter((t) => Date.now() - t < FAIL_WINDOW_MS);
-const lockedOut = (ip) => recentFails(ip).length >= MAX_FAILS;
-function noteFail(ip) {
-  if (fails.size > 5000) for (const [k] of fails) { if (!recentFails(k).length) fails.delete(k); }
-  fails.set(ip, [...recentFails(ip), Date.now()]);
+/** Đếm sự kiện theo IP trong cửa sổ 10 phút (callback hỏng, sai ADMIN_TOKEN). */
+function counter() {
+  const m = new Map();
+  const recent = (ip) => (m.get(ip) || []).filter((t) => Date.now() - t < FAIL_WINDOW_MS);
+  return {
+    count: (ip) => recent(ip).length,
+    note(ip) {
+      if (m.size > 5000) for (const [k] of m) { if (!recent(k).length) m.delete(k); }
+      m.set(ip, [...recent(ip), Date.now()]);
+    },
+  };
 }
+const fails = counter();
+const lockedOut = (ip) => fails.count(ip) >= MAX_FAILS;
+const noteFail = (ip) => fails.note(ip);
 
 // ── trang ──────────────────────────────────────────────────────────────────
 
@@ -131,16 +162,33 @@ function renderPage() {
   return page;
 }
 
-const LOGIN_MSG = { bad: 'Mật khẩu không đúng.', locked: 'Sai quá nhiều lần — thử lại sau 10 phút.' };
-const loginHtml = (msg = '') => `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+const LOGIN_MSG = {
+  state: 'Phiên đăng nhập đã hết hạn — bấm đăng nhập lại.',
+  denied: 'Bạn chưa đồng ý đăng nhập trên Lark.',
+  lark: 'Không đăng nhập được qua Lark — thử lại sau ít phút.',
+  tenant: 'Tài khoản Lark này không thuộc công ty.',
+  locked: 'Thử quá nhiều lần — đợi 10 phút.',
+};
+const shell = (body) => `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Đăng nhập dashboard</title>
 <style>body{font:15px system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;background:#f6f7f9;color:#1b1f24}
-form{background:#fff;padding:28px;border-radius:10px;box-shadow:0 1px 8px #0002;width:min(340px,90vw)}
-input,button{width:100%;box-sizing:border-box;padding:10px;margin-top:12px;font:inherit}
-.e{color:#b3261e;margin-top:10px}</style>
-<form method="post" action="/dashboard/login"><b>Lark MCP — dashboard</b>
-<input type="password" name="password" placeholder="Mật khẩu" autofocus autocomplete="current-password" required>
-<button>Đăng nhập</button>${msg ? `<div class="e">${msg}</div>` : ''}</form>`;
+.card{background:#fff;padding:28px;border-radius:10px;box-shadow:0 1px 8px #0002;width:min(360px,90vw)}
+button{display:block;width:100%;box-sizing:border-box;padding:10px;margin-top:14px;font:inherit;
+background:#3370ff;color:#fff;border:0;border-radius:6px;cursor:pointer}
+.m{color:#5f6672;margin-top:12px;font-size:14px}.e{color:#b3261e;margin-top:10px}</style>
+<div class="card"><b>Lark MCP — dashboard</b>${body}</div>`;
+
+const loginHtml = (msg = '') => shell(`
+<p class="m">Đăng nhập bằng tài khoản Lark của công ty để xem.</p>
+<form method="post" action="/dashboard/login"><button autofocus>Đăng nhập bằng Lark</button></form>
+${msg ? `<div class="e">${esc(msg)}</div>` : ''}`);
+
+// Cookie phiên là SameSite=Strict: lượt Lark chuyển về là cross-site nên trình
+// duyệt không gửi cookie đó kèm theo — redirect thẳng sang /dashboard sẽ lại ra
+// trang đăng nhập. Trả trang nhỏ tự chuyển: lượt đó do chính trang này khởi tạo.
+const bounceHtml = () => shell(`
+<meta http-equiv="refresh" content="0;url=/dashboard">
+<p class="m">Đã đăng nhập. <a href="/dashboard">Vào dashboard</a></p>`);
 
 const CSP = [
   "default-src 'self'",
@@ -242,7 +290,7 @@ const clip = (v, n) => String(v || '').slice(0, n);
 
 export function buildDashboardRouter() {
   const r = express.Router();
-  // Mặc định ĐÓNG: chưa có mật khẩu đủ dài thì không có route nào cả (404).
+  // `DASHBOARD=off` thì không có route nào cả (404).
   if (!dashboardEnabled) return r;
 
   r.use('/dashboard', securityHeaders);
@@ -251,21 +299,64 @@ export function buildDashboardRouter() {
     res.type('html').send(loggedIn(req) ? renderPage() : loginHtml());
   });
 
-  r.post('/dashboard/login', express.urlencoded({ extended: false, limit: '2kb' }), (req, res) => {
+  // Bấm "Đăng nhập bằng Lark": sinh state, chuyển sang trang đăng nhập của Lark.
+  r.post('/dashboard/login', (req, res) => {
     if (!sameOrigin(req)) return res.status(403).type('html').send(loginHtml());
-    if (lockedOut(req.ip)) return res.status(429).type('html').send(loginHtml(LOGIN_MSG.locked));
-    if (!passwordOk(req.body?.password ?? '')) {
+    const state = crypto.randomBytes(24).toString('base64url');
+    const url = new URL(`${config.accountsBase}/open-apis/authen/v1/authorize`);
+    url.searchParams.set('client_id', LOGIN_APP_ID);
+    url.searchParams.set('redirect_uri', publicUrlFor(req) + CALLBACK_PATH);
+    url.searchParams.set('state', state);
+    res.setHeader('Set-Cookie', setCookie(STATE_COOKIE, state, STATE_S, 'Lax'));
+    res.redirect(303, url.toString());
+  });
+
+  r.get(CALLBACK_PATH, async (req, res) => {
+    const fail = (status, msg) => {
+      res.setHeader('Set-Cookie', setCookie(STATE_COOKIE, '', 0, 'Lax'));
+      return res.status(status).type('html').send(loginHtml(msg));
+    };
+    if (lockedOut(req.ip)) return fail(429, LOGIN_MSG.locked);
+
+    const want = Buffer.from(cookieOf(req, STATE_COOKIE));
+    const got = Buffer.from(String(req.query?.state || ''));
+    if (want.length < 32 || got.length !== want.length || !crypto.timingSafeEqual(got, want)) {
       noteFail(req.ip);
-      console.warn(`[dashboard] đăng nhập sai từ ${req.ip}`);
-      return res.status(401).type('html').send(loginHtml(LOGIN_MSG.bad));
+      return fail(400, LOGIN_MSG.state);
     }
-    res.setHeader('Set-Cookie', `${COOKIE}=${newSession()}; Max-Age=${SESSION_MS / 1000}; Path=/dashboard; HttpOnly; Secure; SameSite=Strict`);
-    res.redirect(303, '/dashboard');
+    const code = String(req.query?.code || '');
+    if (!code || req.query?.error) return fail(400, LOGIN_MSG.denied);
+
+    let me;
+    try {
+      const tokens = await exchangeAuthCode({
+        code, redirectUri: publicUrlFor(req) + CALLBACK_PATH, appId: LOGIN_APP_ID, appSecret: LOGIN_APP_SECRET,
+      });
+      me = (await larkApi('GET', '/open-apis/authen/v1/user_info', { token: tokens.access_token })).data || {};
+    } catch (e) {
+      noteFail(req.ip);
+      console.error(`[dashboard] đăng nhập Lark lỗi: ${e.message}`);
+      return fail(502, LOGIN_MSG.lark);
+    }
+    if (!/^ou_[A-Za-z0-9_-]{1,80}$/.test(me.open_id || '')) return fail(502, LOGIN_MSG.lark);
+    if (TENANT_KEY && me.tenant_key !== TENANT_KEY) {
+      console.warn(`[dashboard] từ chối ${me.open_id}: tenant ${me.tenant_key || '?'} không phải công ty`);
+      auditAuth({ event: 'dashboard_login', openId: me.open_id, userName: me.name, ok: false, errorMsg: 'tenant khác' });
+      return fail(403, LOGIN_MSG.tenant);
+    }
+
+    console.log(`[dashboard] ${me.name || '?'} (${me.open_id}) đăng nhập`);
+    auditAuth({ event: 'dashboard_login', openId: me.open_id, userName: me.name });
+    res.setHeader('Set-Cookie', [
+      setCookie(COOKIE, newSession(me.open_id), SESSION_MS / 1000),
+      setCookie(STATE_COOKIE, '', 0, 'Lax'),
+    ]);
+    res.type('html').send(bounceHtml());
   });
 
   r.post('/dashboard/logout', (req, res) => {
     if (!sameOrigin(req)) return res.status(403).end();
-    res.setHeader('Set-Cookie', `${COOKIE}=; Max-Age=0; Path=/dashboard; HttpOnly; Secure; SameSite=Strict`);
+    res.setHeader('Set-Cookie', setCookie(COOKIE, '', 0));
     res.redirect(303, '/dashboard');
   });
 

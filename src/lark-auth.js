@@ -33,11 +33,11 @@ export async function startDeviceFlow(extraScopes = []) {
   };
 }
 
-async function tokenEndpoint(params) {
+async function tokenEndpoint(params, app = { appId: config.appId, appSecret: config.appSecret }) {
   const res = await fetchRetry(`${config.openBase}/open-apis/authen/v2/oauth/token`, {
     method: 'POST',
     headers: FORM,
-    body: form({ client_id: config.appId, client_secret: config.appSecret, ...params }),
+    body: form({ client_id: app.appId, client_secret: app.appSecret, ...params }),
   });
   const text = await res.text();
   let j;
@@ -70,6 +70,16 @@ export async function pollDeviceFlow(deviceCode) {
   if (j.error === 'authorization_pending') return { status: 'pending' };
   if (j.error === 'slow_down') return { status: 'slow_down' };
   return { status: 'error', error: j.error || 'unknown', description: j.error_description || '' };
+}
+
+/**
+ * OAuth chuyển hướng (đăng nhập dashboard): đổi `code` Lark trả về callback lấy
+ * user access token. `redirectUri` phải khớp đúng URL đã gửi lúc /authorize.
+ */
+export async function exchangeAuthCode({ code, redirectUri, appId, appSecret }) {
+  const j = await tokenEndpoint({ grant_type: 'authorization_code', code, redirect_uri: redirectUri }, { appId, appSecret });
+  if (!j.access_token) throw new Error(`đổi code lỗi: ${j.error || j.code || '?'} ${j.error_description || j.msg || ''}`.trim());
+  return j;
 }
 
 /** Lưu token kèm hạn tuyệt đối + open_id lấy từ chính token đó. */

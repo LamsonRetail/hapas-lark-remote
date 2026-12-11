@@ -138,7 +138,7 @@ hapas-lark-remote/
 │  ├─ audit.js            ghi audit (đồng bộ, lỗi chỉ log) + auditAuth
 │  ├─ machines.js         ghi danh tính người dùng remote vào bảng machines
 │  ├─ admin.js            GET /admin/grants, POST /admin/revoke, POST /admin/refresh — chỉ từ loopback
-│  ├─ dashboard.js        /dashboard: đăng nhập DASHBOARD_PASSWORD, API số liệu (qua worker), nút gia hạn
+│  ├─ dashboard.js        /dashboard: đăng nhập bằng Lark (OAuth chuyển hướng, /dashboard/callback), API số liệu (qua worker), nút gia hạn
 │  ├─ migrate-supabase.mjs  chuyển dữ liệu Supabase + audit-spill cũ sang SQLite, một lần
 │  ├─ canary.js           9 probe đọc + 3 probe ghi mỗi giờ, DM khi hỏng
 │  ├─ canary-write.js     probe ghi: ghi → đọc lại đối chiếu → dọn sạch
@@ -212,7 +212,7 @@ Mỗi tool phải nằm trong đúng một nhóm ở [hints.js](../src/tools/hin
 `keepalive` xoay token cho mọi người mỗi 12h, nên bình thường không ai chạm ngưỡng. Nút này cho đường **chạy tay** khi vừa dựng lại server sau một đợt tắt dài và không muốn đợi lượt kế tiếp:
 
 ```
-trình duyệt ──cookie DASHBOARD_PASSWORD + x-admin-token (ADMIN_TOKEN)──▶ POST /dashboard/api/refresh
+trình duyệt ──cookie đăng nhập Lark + x-admin-token (ADMIN_TOKEN)──▶ POST /dashboard/api/refresh
                                           │ cùng tiến trình
                                           ▼
                        runRefresh(): forceRefresh ─▶ lark_whoami ─▶ publishTokenExpiry
@@ -369,7 +369,9 @@ Mọi đường cùng ngữ nghĩa (`revokeGrant`): bỏ hết bearer của ch�
 | `CANARY_OPEN_ID` | Chạy canary dưới danh nghĩa user này — phải là người đã đăng nhập |
 | `CANARY_ALERT_OPEN_ID` | Ai nhận DM cảnh báo. Mặc định là `CANARY_OPEN_ID` |
 | `CANARY_WRITE` | `1` (mặc định) = có probe ghi; `0` = chỉ đọc |
-| `DASHBOARD_PASSWORD` | Mật khẩu `/dashboard`. Trống hoặc < 16 ký tự = không có dashboard |
+| `DASHBOARD` | `off` = không có `/dashboard`. Mặc định bật, đăng nhập bằng Lark |
+| `DASHBOARD_TENANT_KEY` | Không bắt buộc. Đặt thì chỉ nhận tài khoản Lark có đúng `tenant_key` này |
+| `DASHBOARD_LARK_APP_ID` / `DASHBOARD_LARK_APP_SECRET` | Không bắt buộc. Đăng nhập dashboard qua app Lark khác (mặc định: `LARK_APP_ID` của server). Redirect URL `<PUBLIC_URL>/dashboard/callback` phải khai trong app dùng để đăng nhập |
 | `ADMIN_TOKEN` | Token của `/admin/*` (chỉ loopback) và của nút gia hạn trên dashboard |
 | `DASHBOARD_WORKER_MB` | Trần bộ nhớ worker tính số dashboard, mặc định 3072 |
 | `SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY` | CHỈ `migrate-supabase.mjs` đọc, một lần. Server không dùng |

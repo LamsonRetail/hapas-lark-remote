@@ -169,7 +169,7 @@ Bảng `machines` trong SQLite đã có khoá chính `(machine_id, app_id)`.)
 ## Chạy
 
 Dashboard là một phần của server MCP: `node src/server.js` (hoặc container) rồi
-mở `/dashboard`, đăng nhập bằng `DASHBOARD_PASSWORD`. Không có bước deploy riêng, không
+mở `/dashboard`, bấm "Đăng nhập bằng Lark". Không có bước deploy riêng, không
 còn Vercel hay Supabase; số liệu đọc thẳng `DATA_DIR/lark.db` qua `data.mjs`.
 
 Muốn một file tĩnh để xem bố cục không cần server: `npm run dashboard:preview`
@@ -178,14 +178,32 @@ rồi mở `dashboard/preview.html` (số nướng sẵn, bộ lọc toàn cục
 ## Truy cập
 
 Trang bày tên nhân viên, `open_id` và hạn refresh token, nên `/dashboard` và mọi
-`/dashboard/api/*` đòi đăng nhập bằng `DASHBOARD_PASSWORD` (`src/dashboard.js`):
+`/dashboard/api/*` đòi đăng nhập bằng tài khoản Lark (`src/dashboard.js`). Ai
+trong công ty đăng nhập được là xem được:
 
-- Chưa đặt, hoặc ngắn hơn 16 ký tự → không có `/dashboard` (404). Mặc định đóng.
-- Mật khẩu so qua SHA-256 + `timingSafeEqual`. Sai 10 lần / 10 phút / IP → khoá
-  10 phút (IP thật lấy từ X-Forwarded-For của Caddy, `trust proxy = 1`).
-- Cookie `lmcp_dash = v2.<hạn>.<HMAC>`: ký bằng khoá dẫn xuất từ mật khẩu, hạn
-  12 giờ nằm trong phần được ký. `HttpOnly; Secure; SameSite=Strict; Path=/dashboard`.
-  Đổi mật khẩu = đăng xuất mọi người.
+- Bấm "Đăng nhập bằng Lark" → chuyển sang trang đăng nhập của Lark → Lark trả về
+  `<PUBLIC_URL>/dashboard/callback` → server đổi `code` lấy token, đọc
+  `user_info`, cấp cookie phiên. Chỉ xin danh tính (không scope); token Lark
+  dùng một lần rồi bỏ, không vào kho token của MCP.
+- **Phải khai Redirect URL** `<PUBLIC_URL>/dashboard/callback` trong app Lark
+  (Developer Console → app → Security Settings → Redirect URLs), mỗi tên miền
+  trong `PUBLIC_URL_ALT` cũng một dòng. Server in sẵn đúng các URL này lúc khởi
+  động (`dash   : khai Redirect URL cho app …`). Thiếu thì Lark báo lỗi 20029.
+- Mặc định đăng nhập qua chính app của server (`LARK_APP_ID`). Muốn qua app khác
+  (ví dụ bot riêng) thì đặt `DASHBOARD_LARK_APP_ID` + `DASHBOARD_LARK_APP_SECRET`
+  và khai Redirect URL trong app đó.
+- "Trong công ty" do Lark bảo đảm (app tự xây chỉ người trong tenant đăng nhập
+  được). Muốn server tự so thêm thì đặt `DASHBOARD_TENANT_KEY`.
+- `state` ngẫu nhiên giữ trong cookie `lmcp_dash_state` (SameSite=Lax, 10 phút)
+  và so khớp ở callback — chặn login CSRF. Callback hỏng 10 lần / 10 phút / IP
+  thì khoá IP đó 10 phút.
+- Cookie phiên là SameSite=Strict, nên callback trả một trang nhỏ tự chuyển sang
+  `/dashboard` thay vì redirect thẳng (redirect thẳng trong lượt cross-site từ
+  Lark về thì trình duyệt không gửi cookie Strict → lại ra trang đăng nhập).
+- Cookie `lmcp_dash = v3.<hạn>.<open_id>.<HMAC>`: ký bằng khoá dẫn xuất từ
+  `LARK_APP_SECRET`, hạn 12 giờ. `HttpOnly; Secure; SameSite=Strict; Path=/dashboard`.
+  Mỗi lượt đăng nhập ghi audit `__auth.dashboard_login`.
+- `DASHBOARD=off` → không có `/dashboard` (404).
 - Mọi POST phải cùng nguồn (Sec-Fetch-Site / Origin). Trang có CSP,
   `X-Frame-Options: DENY`, `Cache-Control: no-store`.
 - Nút "Gia hạn token" là thao tác ghi duy nhất nên còn đòi thêm `x-admin-token`
