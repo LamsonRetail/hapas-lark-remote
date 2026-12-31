@@ -144,6 +144,9 @@ hapas-lark-remote/
 │  ├─ keepalive.js        xoay token 12h/lượt để phiên Lark không rụng sau 7 ngày
 │  ├─ notify.js           DM cảnh báo cho quản trị, dùng chung canary + keepalive
 │  ├─ files.js            tool xuất file → trả link tải, không phải đường dẫn ổ đĩa
+│  ├─ download.js         tải file từ URL người dùng đưa, chỉ nối tới IP công khai
+│  ├─ image-size.js       đọc kích thước ảnh từ phần đầu file
+│  ├─ limiter.js          giới hạn số lượt tải file lớn cùng lúc (3), kẻo hết RAM
 │  ├─ config.js           đọc .env, chọn host theo LARK_DOMAIN, version từ package.json
 │  └─ tools/
 │     ├─ index.js         gom spec, chặn trùng tên + tool chưa phân loại
@@ -154,6 +157,7 @@ hapas-lark-remote/
 ├─ test/
 │  ├─ e2e.js              đúng luồng Claude: register → authorize → token → gọi tool
 │  ├─ refresh-race.js     ép token hết hạn + nhiều call ập vào cùng lúc
+│  ├─ base-attachment.js  tải ảnh/file vào Base + chặn URL nội bộ, offline (npm run test:base)
 │  ├─ admin-local.js      /admin/grants + /admin/revoke, offline (npm run test:admin)
 │  └─ parity-check.js     đối chiếu bộ tool với bản zip
 │
@@ -413,6 +417,7 @@ Cả sáu tìm ra bằng cách đối chiếu tay với `lark-cli --dry-run`. **
 - **`oauth.json` chỉ phình.** Mỗi lần thêm connector là một client DCR mới, không có cơ chế dọn client không còn token.
 - **Không có tool tạo Base, tạo trường Base, tạo sự kiện lịch.** Scope đã có, chỉ thiếu tool — tạm dùng `lark_api_call`.
 - **Cấu hình Base qua base/v3 (21/10/2026):** `base_view_config` (lọc/sắp theo cột công thức, nhóm theo Lookup, thứ tự cột), `base_field_update` (đổi tên cột Lookup/Nút — đọc định nghĩa cũ rồi gửi đủ vì PUT thay cả cột), `base_form_config`, `base_workflow_get/update`, `base_button_bind` (luôn gắn bằng ID cột: gọi bằng tên thì Lark không đồng bộ trigger), kèm `base_field_list/view_list/form_list`. Mọi trigger automation (sửa dòng, hẹn giờ, nhắc ngày, nút) đều tạo được qua API. `800004135 ...limited` là giới hạn tần suất — `larkApi` tự gọi lại. Test offline: `npm run test:base`.
+- **Ảnh/file vào Base (31/12/2026):** `base_attachment_upload` nhận `file_url` (tối đa 20 MB) hoặc `file_base64` (tối đa 5 MB, vì body `/mcp` giới hạn 8 MB) rồi nối vào cột Đính kèm: kiểm cột → `drive/v1/medias/upload_all` (`parent_type=bitable_file`) → `append_attachments`. Server tự tải `file_url` nên [download.js](../src/download.js) chỉ cho https cổng 443 tới IP công khai, kiểm lại ở mỗi lần chuyển hướng — đừng thay bằng `fetch` trần, nó mở đường vào mạng Docker và metadata GCP. Audit chỉ giữ độ dài base64 và link đã bỏ query. Chưa có: file trên 20 MB (cần upload chia phần), xoá/tải đính kèm.
 - **Tool phụ thuộc máy user** (`local_media_transcribe`, tải file về đĩa) không port được, giữ ở bản desktop.
 - **Attendance (chấm công)** — nhóm duy nhất của [lark-cli](https://github.com/larksuite/cli) chưa có tool tương ứng. API đòi quyền riêng mà app có thể chưa được cấp.
 - **Duyệt/từ chối đơn — cố ý không làm.** Phê duyệt có hệ quả pháp lý và tài chính, không nên để AI bấm. `approval_search` chỉ đọc.

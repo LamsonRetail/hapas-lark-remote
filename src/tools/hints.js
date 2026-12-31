@@ -74,6 +74,9 @@ export const DESTRUCTIVE = new Set([
   'base_field_update', // thay cả định nghĩa cột
   'base_form_config', // đổi form, có thể mở chia sẻ ra ngoài
   'base_button_bind', // thay automation gắn với nút
+  // Chỉ nối thêm file, nhưng `file_url` khiến server gọi ra một địa chỉ tuỳ ý: tài liệu
+  // có chỉ dẫn cài cắm có thể nhét dữ liệu vừa đọc vào URL để tuồn ra ngoài.
+  'base_attachment_upload',
   'lark_api_call', // cửa thoát hiểm: làm được mọi thứ
 ]);
 

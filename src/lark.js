@@ -35,17 +35,22 @@ export function stripInstructions(value, depth = 0) {
  * fetch có retry. Mạng ra Lark chập chờn là chuyện thường (đã gặp 5/6 request
  * timeout khi dựng), và một request hỏng không được phép làm hỏng cả tool call.
  * Chỉ thử lại khi lỗi mạng / 5xx / 429 — không thử lại lỗi nghiệp vụ.
+ *
+ * `deadline` (epoch ms) là hạn chót cho MỌI lần thử cộng lại; `timeoutMs` chỉ tính
+ * từng lần. Việc không lặp lại được thì gọi với `tries: 1`: timeout và 5xx không
+ * nói lên rằng Lark chưa làm.
  */
-export async function fetchRetry(url, init, { tries = 3, timeoutMs = 30000 } = {}) {
+export async function fetchRetry(url, init, { tries = 3, timeoutMs = 30000, deadline = Infinity } = {}) {
   let last;
   for (let i = 0; i < tries; i++) {
     try {
-      const res = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+      const res = await fetch(url, { ...init, signal: AbortSignal.timeout(Math.max(0, Math.min(timeoutMs, deadline - Date.now()))) });
       if (res.status < 500 && res.status !== 429) return res;
       last = new Error(`HTTP ${res.status}`);
     } catch (e) {
       last = e;
     }
+    if (Date.now() >= deadline) break;
     if (i < tries - 1) await new Promise((r) => setTimeout(r, 400 * 2 ** i + Math.floor(Math.random() * 250)));
   }
   throw last;
@@ -73,7 +78,12 @@ const isRateLimited = (code, msg) =>
 const RATE_TRIES = 3;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-export async function larkApi(method, apiPath, { params, body, token, raw = false, timeoutMs = 30000 } = {}) {
+/** `form` (FormData) thay cho `body` khi API nhận file: fetch tự đặt Content-Type kèm boundary. */
+export async function larkApi(
+  method,
+  apiPath,
+  { params, body, form, token, raw = false, timeoutMs = 30000, tries, deadline } = {},
+) {
   const url = new URL(config.openBase + apiPath);
   if (params) {
     for (const [k, v] of Object.entries(params)) {
@@ -87,12 +97,12 @@ export async function larkApi(method, apiPath, { params, body, token, raw = fals
       {
         method,
         headers: {
-          'Content-Type': 'application/json; charset=utf-8',
+          ...(form ? {} : { 'Content-Type': 'application/json; charset=utf-8' }),
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
-        body: body === undefined ? undefined : JSON.stringify(body),
+        body: form || (body === undefined ? undefined : JSON.stringify(body)),
       },
-      { timeoutMs },
+      { timeoutMs, tries, deadline },
     );
 
     if (raw) return res; // cho download file

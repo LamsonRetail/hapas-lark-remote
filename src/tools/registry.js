@@ -2,6 +2,7 @@ import { larkApi, larkApiAll, getBotToken } from '../lark.js';
 import { auditToolCall } from '../audit.js';
 import { touchMachine } from '../machines.js';
 import { saveFile } from '../files.js';
+import { downloadPublic } from '../download.js';
 import { annotationsFor } from './hints.js';
 
 /**
@@ -47,6 +48,8 @@ export function apiFor(getToken, actor) {
       const buffer = Buffer.from(await res.arrayBuffer());
       return saveFile({ buffer, name, mime: mime || res.headers.get('content-type'), openId: actor.openId });
     },
+    /** Tải file từ URL người dùng đưa — chỉ địa chỉ công khai, xem download.js. */
+    download: downloadPublic,
     saveText(text, name, mime = 'text/plain; charset=utf-8') {
       return saveFile({ buffer: Buffer.from(text, 'utf8'), name, mime, openId: actor.openId });
     },
@@ -120,7 +123,8 @@ export function registerAll(server, specs, getToken, actor = {}) {
           // mỗi lần cắm lại, không nhóm được và người đọc không hiểu.
           clientApp: actor.clientApp,
           toolName: t.name,
-          args,
+          // Tool nhận nội dung file hoặc link có chữ ký thì tự che phần đó đi
+          args: t.auditArgs ? t.auditArgs(args) : args,
           ok,
           errorMsg,
           larkCode,
