@@ -1,5 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { imageSize } from '../../image-size.js';
+
+// upload_all của Lark nhận tối đa 20 MB. base64 phình 4/3 và phải nằm gọn trong
+// giới hạn 8 MB của body /mcp (server.js), nên trần thấp hơn hẳn.
+const MB = 1024 * 1024;
+const UPLOAD_MAX_MB = 20;
+const BASE64_MAX_MB = 5;
 
 /** Bitable: bảng, bản ghi, dashboard, automation. */
 export default [
@@ -125,6 +132,30 @@ export default [
       const recs = h.jsonArg(a.records, 'records');
       return batchCreate(api, a, Array.isArray(recs) ? recs : [recs]);
     },
+  },
+  {
+    name: 'base_attachment_upload',
+    desc:
+      '[BASE] Tải MỘT ảnh/file lên và gắn vào cột Đính kèm của một bản ghi đã có. File được thêm vào ô, ' +
+      'không thay file cũ — gọi lại là có thêm một bản. Truyền đúng một trong hai: `file_url` (link https ' +
+      `công khai, tối đa ${UPLOAD_MAX_MB} MB) hoặc \`file_base64\` (file nhỏ, tối đa ${BASE64_MAX_MB} MB). ` +
+      'Server không đọc được đường dẫn trên máy người dùng.',
+    schema: {
+      base_token: z.string(),
+      table_id: z.string(),
+      record_id: z.string(),
+      field_id: z.string().describe('ID hoặc tên cột Đính kèm'),
+      file_url: z.string().optional().describe('Link https tải thẳng ra file, không cần đăng nhập'),
+      file_base64: z.string().optional().describe('Nội dung file dạng base64 (nhận cả data: URI)'),
+      file_name: z.string().optional().describe('Tên file kèm đuôi. Bắt buộc với file_base64; với file_url thì bỏ trống là lấy theo link'),
+    },
+    // Nội dung file không thuộc về nhật ký; query của link hay mang chữ ký truy cập
+    auditArgs: ({ file_url: url, file_base64: b64, ...rest }) => ({
+      ...rest,
+      ...(url === undefined ? {} : { file_url: String(url).replace(/[?#].*$/s, '?…').replace(/\/\/[^/]*@/, '//…@') }),
+      ...(b64 === undefined ? {} : { file_base64: `[${String(b64).length} ký tự]` }),
+    }),
+    handler: async (a, api) => v3(async () => uploadAttachment(api, a)),
   },
   {
     name: 'base_data_query',
@@ -525,6 +556,77 @@ async function bindButton(api, a) {
     r.warning = 'Đã gắn nhưng Lark chưa đồng bộ trigger của nút — gọi lại base_button_bind lần nữa.';
   }
   return r;
+}
+
+const EXT = {
+  'image/png': '.png', 'image/jpeg': '.jpg', 'image/gif': '.gif', 'image/webp': '.webp', 'application/pdf': '.pdf',
+};
+
+function decodeBase64(input) {
+  const m = String(input).match(/^\s*data:([^;,]*)[^,]*;base64,/i);
+  const s = (m ? String(input).slice(m[0].length) : String(input)).replace(/\s+/g, '');
+  // Buffer.from lặng lẽ bỏ ký tự lạ — không kiểm thì file hỏng vẫn lên trót lọt
+  if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(s) || s.replace(/=+$/, '').length % 4 === 1) {
+    throw new Error('file_base64 không phải base64 hợp lệ.');
+  }
+  const buffer = Buffer.from(s, 'base64');
+  if (buffer.length > BASE64_MAX_MB * MB) {
+    throw new Error(`file_base64 vượt quá ${BASE64_MAX_MB} MB — dùng file_url cho file lớn hơn.`);
+  }
+  return { buffer, mime: m ? m[1].toLowerCase() : '', name: '' };
+}
+
+/** Bỏ ký tự điều khiển và dấu gạch chéo; thiếu đuôi thì thêm theo loại file. */
+function cleanName(name, mime) {
+  const s = String(name || '').replace(/[\p{Cc}/\\]+/gu, '_').trim() || 'file';
+  const dot = s.match(/\.[A-Za-z0-9]{1,10}$/);
+  const ext = dot ? dot[0] : EXT[mime] || '';
+  const stem = dot ? s.slice(0, -ext.length) : s;
+  return [...stem].slice(0, 200).join('') + ext;
+}
+
+/**
+ * Ba bước, bóc từ `lark-cli base +record-upload-attachment --dry-run`: kiểm cột →
+ * tải lên làm media của Base → nối file_token vào ô. Kiểm cột trước để gọi nhầm cột
+ * thì không để lại file mồ côi trong Base.
+ */
+async function uploadAttachment(api, a) {
+  if (Boolean(a.file_url) === Boolean(a.file_base64)) throw new Error('Truyền đúng một trong hai: file_url hoặc file_base64.');
+  if (a.file_base64 && !a.file_name?.trim()) throw new Error('file_base64 cần kèm file_name (có đuôi file).');
+  const recordId = decodeURIComponent(seg(a.record_id, 'record_id'));
+  const inline = a.file_base64 ? decodeBase64(a.file_base64) : null;
+
+  const field = (await api.get(`${tablePath(a)}/fields/${seg(a.field_id, 'field_id')}`)).data || {};
+  if (field.type !== 'attachment') throw new Error(`Cột ${JSON.stringify(a.field_id)} không phải cột Đính kèm.`);
+
+  const file = inline || (await api.download(a.file_url, { maxBytes: UPLOAD_MAX_MB * MB }));
+  if (!file.buffer.length) throw new Error('File rỗng.');
+  const name = cleanName(a.file_name?.trim() || file.name, file.mime);
+  // Link chia sẻ (Drive, Lark, OneDrive…) trả trang web chứ không phải file
+  if (file.mime === 'text/html' && !/\.html?$/i.test(name)) {
+    throw new Error('Link này trả về một trang web, không phải file — cần link tải thẳng, không đòi đăng nhập.');
+  }
+
+  const form = new FormData();
+  form.set('file_name', name);
+  form.set('parent_type', 'bitable_file');
+  form.set('parent_node', a.base_token.trim());
+  form.set('size', String(file.buffer.length));
+  form.set('file', new Blob([file.buffer]), name);
+  const token = (await api.post('/open-apis/drive/v1/medias/upload_all', { form, timeoutMs: 120_000 })).data?.file_token;
+  if (!token) throw new Error('Lark nhận file nhưng không trả file_token.');
+
+  const dim = imageSize(file.buffer);
+  const item = { file_token: token, ...(dim ? { image_width: dim.width, image_height: dim.height } : {}) };
+  try {
+    await api.post(`${tablePath(a)}/append_attachments`, {
+      body: { attachments: { [recordId]: { [field.id || a.field_id]: [item] } } },
+    });
+  } catch (e) {
+    e.message += ' — file đã tải lên nhưng CHƯA gắn được vào bản ghi; kiểm lại record_id và quyền sửa bản ghi.';
+    throw e;
+  }
+  return { record_id: recordId, field: field.name || a.field_id, file_token: token, file_name: name, size_bytes: file.buffer.length };
 }
 
 /** Lark từ chối bước thiếu tiêu đề (800004006 "step title is empty") — điền sẵn. */

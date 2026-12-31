@@ -73,7 +73,8 @@ const isRateLimited = (code, msg) =>
 const RATE_TRIES = 3;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-export async function larkApi(method, apiPath, { params, body, token, raw = false, timeoutMs = 30000 } = {}) {
+/** `form` (FormData) thay cho `body` khi API nhận file: fetch tự đặt Content-Type kèm boundary. */
+export async function larkApi(method, apiPath, { params, body, form, token, raw = false, timeoutMs = 30000 } = {}) {
   const url = new URL(config.openBase + apiPath);
   if (params) {
     for (const [k, v] of Object.entries(params)) {
@@ -87,10 +88,10 @@ export async function larkApi(method, apiPath, { params, body, token, raw = fals
       {
         method,
         headers: {
-          'Content-Type': 'application/json; charset=utf-8',
+          ...(form ? {} : { 'Content-Type': 'application/json; charset=utf-8' }),
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
-        body: body === undefined ? undefined : JSON.stringify(body),
+        body: form || (body === undefined ? undefined : JSON.stringify(body)),
       },
       { timeoutMs },
     );

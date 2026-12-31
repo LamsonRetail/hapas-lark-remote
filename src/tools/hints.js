@@ -91,6 +91,7 @@ export const ADDITIVE = new Set([
   'dashboard_arrange',
   'base_record_create',
   'base_record_batch_create',
+  'base_attachment_upload', // nối thêm vào ô, không thay file đang có
   'base_workflow_create',
   'task_create',
   'task_complete',
