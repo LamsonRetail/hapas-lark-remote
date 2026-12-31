@@ -6,6 +6,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
@@ -15,12 +16,18 @@ process.env.LARK_APP_SECRET ||= 'test';
 // Thư mục riêng cho mỗi lần chạy, để dòng audit của test không lẫn vào .data/ thật.
 process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'lark-mcp-att-'));
 
+// config.js tự nạp .env, mà registerAll thật thì ghi audit và bảng machines: để trống
+// hai biến này kẻo chạy test trên máy có .env là đẻ người dùng giả vào Supabase thật.
+process.env.SUPABASE_URL = '';
+process.env.SUPABASE_SERVICE_ROLE_KEY = '';
+
 const { default: base } = await import('../src/tools/specs/base.js');
 const { registerAll, helpers } = await import('../src/tools/registry.js');
-const { ADDITIVE } = await import('../src/tools/hints.js');
-const { LarkError, larkApi } = await import('../src/lark.js');
+const { DESTRUCTIVE } = await import('../src/tools/hints.js');
+const { LarkError, larkApi, fetchRetry } = await import('../src/lark.js');
 const { downloadPublic, isPublicIp } = await import('../src/download.js');
 const { imageSize } = await import('../src/image-size.js');
+const { limiter } = await import('../src/limiter.js');
 
 const spec = base.find((t) => t.name === 'base_attachment_upload');
 const T = '/open-apis/base/v3/bases/bascnA/tables/tblB';
@@ -31,12 +38,13 @@ function fakeApi({ field = { id: 'fldA', name: 'Ảnh', type: 'attachment' }, fi
   const calls = [];
   return {
     calls,
-    get: async (p) => { calls.push({ method: 'GET', path: p }); return { data: field }; },
+    get: async (p, o = {}) => { calls.push({ method: 'GET', path: p, ...o }); return { data: field }; },
     post: async (p, o = {}) => {
       calls.push({ method: 'POST', path: p, ...o });
       if (p === UPLOAD) return { data: { file_token: 'boxT' } };
       if (append instanceof Error) throw append;
-      return { data: {} };
+      // Lark thật trả lại danh sách file trong ô, đúng hình dạng đã gửi lên
+      return { data: append || { attachments: o.body.attachments } };
     },
     download: async (url, o) => { calls.push({ method: 'DOWNLOAD', path: url, ...o }); return file; },
   };
@@ -47,7 +55,6 @@ const run = (args, api) =>
 // ── Tool ─────────────────────────────────────────────────────────────────
 
 test('base64: kiểm cột → tải lên → gắn bằng ID cột, kèm kích thước ảnh', async () => {
-  assert.ok(ADDITIVE.has('base_attachment_upload'));
   const api = fakeApi();
   const out = await run({ file_base64: PNG.toString('base64'), file_name: 'ảnh.png' }, api);
 
@@ -144,6 +151,109 @@ test('audit không giữ nội dung file lẫn chữ ký trong link', async () =
   assert.ok(!/BIMAT|matkhau/.test(logged[1]) && logged[1].includes('a.example/x.png'));
 });
 
+test('audit: link chỉ còn máy chủ, đường dẫn và độ dài query; thứ không phải link https thì chỉ còn độ dài', () => {
+  const url = (file_url) => spec.auditArgs({ file_url }).file_url;
+  assert.equal(url('https://a.example/x.png?sig=BIMAT'), 'https://a.example/x.png?[9 ký tự]');
+  assert.equal(url('https://a.example/x.png'), 'https://a.example/x.png');
+  const b64 = Buffer.from('ten,luong').toString('base64');
+  for (const s of [`data:text/csv;base64,${b64}`, b64, 'http://a.example/x', '']) {
+    assert.equal(url(s), `[không phải link https, ${s.length} ký tự]`);
+  }
+});
+
+test('client phải hỏi lại mỗi lần: file_url khiến server gọi ra địa chỉ tuỳ ý', () => {
+  assert.ok(DESTRUCTIVE.has('base_attachment_upload'));
+});
+
+// ── Gắn đúng một lần, trong hạn ──────────────────────────────────────────
+
+const ARGS = { file_base64: PNG.toString('base64'), file_name: 'a.png' };
+
+test('gắn mà timeout/5xx: báo CHƯA RÕ và bảo đọc lại, không phải TypeError', async () => {
+  const timeout = new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+  for (const append of [timeout, new Error('HTTP 502'), new LarkError('non_json', '200 không phải JSON')]) {
+    await assert.rejects(run(ARGS, fakeApi({ append })), (e) => /CHƯA RÕ.*Đọc lại/.test(e.message) && e.cause === append && e.code === undefined);
+  }
+});
+
+test('Lark báo thành công mà ô không có file thì không được báo xong', async () => {
+  for (const append of [{ attachments: {} }, { attachments: { recR: { fldA: [{ file_token: 'file-cu' }] } } }, { ok: true }]) {
+    await assert.rejects(run(ARGS, fakeApi({ append })), /không xác nhận/);
+  }
+});
+
+test('gắn chỉ gửi một lần; tổng hạn nằm dưới 120 giây của Caddy', async () => {
+  const api = fakeApi();
+  const t0 = Date.now();
+  await run(ARGS, api);
+  const [field, upload, attach] = api.calls;
+  assert.equal(attach.tries, 1);
+  assert.equal(field.deadline, upload.deadline); // một hạn chung, không cộng dồn từng bước
+  assert.ok(upload.deadline - t0 + attach.timeoutMs < 118_000);
+});
+
+test('quá hạn khi chuyển file: nói rõ chưa gắn gì, và không gắn nữa', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const api = fakeApi();
+  api.download = async (_u, { timeoutMs }) => { t.mock.timers.tick(timeoutMs); throw new Error('hết giờ'); };
+  await assert.rejects(run({ file_url: 'https://a.example/x' }, api), /chưa gắn gì/);
+  assert.ok(!api.calls.some((c) => c.method === 'POST'));
+});
+
+test('fetchRetry: tries 1 không gửi lại khi 502; deadline chặn cả chuỗi thử lại; mặc định vẫn 3 lần', async () => {
+  const real = globalThis.fetch;
+  let hits = 0;
+  try {
+    globalThis.fetch = async () => { hits++; return new Response('', { status: 502 }); };
+    await assert.rejects(larkApi('POST', '/open-apis/x', { body: {}, tries: 1 }), /502/);
+    assert.equal(hits, 1);
+
+    hits = 0;
+    await assert.rejects(larkApi('POST', '/open-apis/x', { body: {} }), /502/);
+    assert.equal(hits, 3);
+
+    hits = 0;
+    globalThis.fetch = (_u, { signal }) => { hits++; return new Promise((_, no) => signal.addEventListener('abort', () => no(signal.reason))); };
+    const t0 = Date.now();
+    await assert.rejects(fetchRetry('https://x.example', {}, { timeoutMs: 10_000, deadline: t0 + 150 }));
+    assert.ok(Date.now() - t0 < 5000);
+    assert.ok(hits <= 2);
+  } finally {
+    globalThis.fetch = real;
+  }
+});
+
+test('nhiều lượt cùng lúc: tối đa 3 lượt giữ file trong bộ nhớ, và lượt nào cũng xong', async () => {
+  let now = 0;
+  let peak = 0;
+  const one = () => {
+    const api = fakeApi();
+    api.download = async () => {
+      peak = Math.max(peak, ++now);
+      await new Promise((ok) => setTimeout(ok, 5));
+      return { buffer: PNG, mime: 'image/png', name: 'a.png' };
+    };
+    const post = api.post;
+    api.post = async (p, o) => { if (p === UPLOAD) now--; return post(p, o); };
+    return run({ file_url: 'https://a.example/x' }, api);
+  };
+  assert.equal((await Promise.all(Array.from({ length: 12 }, one))).length, 12);
+  assert.equal(peak, 3);
+});
+
+test('hàng đợi: quá hạn thì bỏ mà không chạy, việc hỏng vẫn trả chỗ', async () => {
+  const slot = limiter(1);
+  let free;
+  const busy = slot(() => new Promise((ok) => { free = ok; }), Date.now() + 1000);
+  let ran = false;
+  await assert.rejects(slot(async () => { ran = true; }, Date.now() + 20), /đang bận/);
+  assert.equal(ran, false);
+  free();
+  await busy;
+  await assert.rejects(slot(async () => { throw new Error('hỏng'); }, Date.now() + 1000), /hỏng/);
+  assert.equal(await slot(async () => 'ok', Date.now() + 1000), 'ok');
+});
+
 test('larkApi gửi FormData thành multipart, không gắn nhãn JSON', async () => {
   const real = globalThis.fetch;
   let sent;
@@ -232,6 +342,14 @@ test('tải: quá cỡ (khai hoặc giấu), HTTP lỗi, treo đều dừng; l�
   await assert.rejects(get('/to-giau'), /vượt quá/);
   await assert.rejects(get('/khong-co?sig=BIMAT'), (e) => /HTTP 404/.test(e.message) && !e.message.includes('BIMAT'));
   await assert.rejects(get('/treo', { timeoutMs: 200 }), /quá .* giây/);
+});
+
+test('tải: không nối được tới IP nào thì lỗi vẫn có tên máy chủ và mã, không phải chuỗi rỗng', async () => {
+  // Nhiều IP cùng hỏng → Node trả AggregateError có message rỗng. Cổng 1 không ai nghe.
+  const refused = (u, o, cb) => https.request(u, {
+    ...o, port: 1, lookup: (_h, _o, done) => done(null, [{ address: '127.0.0.1', family: 4 }, { address: '::1', family: 6 }]),
+  }, cb);
+  await assert.rejects(get('/x?sig=BIMAT', { request: refused }), (e) => /cdn\.example \(E[A-Z]+\)/.test(e.message) && !e.message.includes('BIMAT'));
 });
 
 test('kích thước ảnh: JPEG, GIF, WebP; file lạ hoặc cụt trả null', () => {

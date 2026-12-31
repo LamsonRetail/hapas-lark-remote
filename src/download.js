@@ -17,7 +17,7 @@ import net from 'node:net';
  *   - mỗi lần chuyển hướng kiểm lại từ đầu;
  *   - đếm byte khi đang tải, không tin Content-Length.
  *
- * Câu báo lỗi chỉ nêu tên máy chủ: URL hay mang chữ ký truy cập ở query, mà lỗi
+ * Câu báo lỗi chỉ nêu tên máy chủ và mã lỗi: URL hay mang chữ ký truy cập ở query, mà lỗi
  * thì được ghi vào audit.
  */
 
@@ -175,6 +175,9 @@ export async function downloadPublic(
       };
     }
   } catch (e) {
+    // Lỗi mạng của Node có `code`; lỗi do chính file này ném thì không. Tên miền nhiều
+    // IP mà nối hỏng hết thì Node trả AggregateError có message RỖNG.
+    if (!signal.aborted && e.code) throw new Error(`Không tải được file từ ${u.hostname} (${e.code}).`, { cause: e });
     if (signal.aborted) throw new Error(`Tải file từ ${u.hostname} quá ${Math.round(timeoutMs / 1000)} giây.`);
     throw e;
   }

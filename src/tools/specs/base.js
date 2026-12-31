@@ -1,12 +1,20 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { imageSize } from '../../image-size.js';
+import { LarkError } from '../../lark.js';
+import { limiter } from '../../limiter.js';
 
 // upload_all của Lark nhận tối đa 20 MB. base64 phình 4/3 và phải nằm gọn trong
 // giới hạn 8 MB của body /mcp (server.js), nên trần thấp hơn hẳn.
 const MB = 1024 * 1024;
 const UPLOAD_MAX_MB = 20;
 const BASE64_MAX_MB = 5;
+
+// Caddy cắt kết nối sau 120 giây im lặng (deploy/mcp.hapas.vn.caddy). Chạy quá mốc đó
+// thì người dùng thấy lỗi trong khi file vẫn được gắn, gọi lại là thành hai bản.
+const UPLOAD_MS = 85_000; // kiểm cột + chờ lượt + tải về + đẩy lên
+const ATTACH_MS = 25_000; // gắn vào ô
+const uploadSlot = limiter(3);
 
 /** Bitable: bảng, bản ghi, dashboard, automation. */
 export default [
@@ -152,7 +160,7 @@ export default [
     // Nội dung file không thuộc về nhật ký; query của link hay mang chữ ký truy cập
     auditArgs: ({ file_url: url, file_base64: b64, ...rest }) => ({
       ...rest,
-      ...(url === undefined ? {} : { file_url: String(url).replace(/[?#].*$/s, '?…').replace(/\/\/[^/]*@/, '//…@') }),
+      ...(url === undefined ? {} : { file_url: auditUrl(url) }),
       ...(b64 === undefined ? {} : { file_base64: `[${String(b64).length} ký tự]` }),
     }),
     handler: async (a, api) => v3(async () => uploadAttachment(api, a)),
@@ -558,6 +566,18 @@ async function bindButton(api, a) {
   return r;
 }
 
+/**
+ * Link để ghi audit: tên máy chủ và đường dẫn, còn query chỉ ghi độ dài — đủ thấy có
+ * dữ liệu bị nhét vào đó hay không mà không giữ chữ ký. Không phải link https (vd
+ * model đặt nhầm data: URI hay base64 vào đây) thì chính nó là nội dung file.
+ */
+function auditUrl(raw) {
+  const s = String(raw);
+  const u = URL.canParse(s) ? new URL(s) : null;
+  if (u?.protocol !== 'https:') return `[không phải link https, ${s.length} ký tự]`;
+  return `https://${u.host}${u.pathname}${u.search ? `?[${u.search.length - 1} ký tự]` : ''}`;
+}
+
 const EXT = {
   'image/png': '.png', 'image/jpeg': '.jpg', 'image/gif': '.gif', 'image/webp': '.webp', 'application/pdf': '.pdf',
 };
@@ -596,37 +616,73 @@ async function uploadAttachment(api, a) {
   const recordId = decodeURIComponent(seg(a.record_id, 'record_id'));
   const inline = a.file_base64 ? decodeBase64(a.file_base64) : null;
 
-  const field = (await api.get(`${tablePath(a)}/fields/${seg(a.field_id, 'field_id')}`)).data || {};
+  const deadline = Date.now() + UPLOAD_MS;
+  const field = (await api.get(`${tablePath(a)}/fields/${seg(a.field_id, 'field_id')}`, { deadline })).data || {};
   if (field.type !== 'attachment') throw new Error(`Cột ${JSON.stringify(a.field_id)} không phải cột Đính kèm.`);
 
-  const file = inline || (await api.download(a.file_url, { maxBytes: UPLOAD_MAX_MB * MB }));
-  if (!file.buffer.length) throw new Error('File rỗng.');
-  const name = cleanName(a.file_name?.trim() || file.name, file.mime);
-  // Link chia sẻ (Drive, Lark, OneDrive…) trả trang web chứ không phải file
-  if (file.mime === 'text/html' && !/\.html?$/i.test(name)) {
-    throw new Error('Link này trả về một trang web, không phải file — cần link tải thẳng, không đòi đăng nhập.');
-  }
+  const up = await uploadSlot(() => uploadMedia(api, a, inline, deadline), deadline);
+  await attach(api, a, recordId, field.id || a.field_id, up);
+  return { record_id: recordId, field: field.name || a.field_id, file_token: up.token, file_name: up.name, size_bytes: up.size };
+}
 
-  const form = new FormData();
-  form.set('file_name', name);
-  form.set('parent_type', 'bitable_file');
-  form.set('parent_node', a.base_token.trim());
-  form.set('size', String(file.buffer.length));
-  form.set('file', new Blob([file.buffer]), name);
-  const token = (await api.post('/open-apis/drive/v1/medias/upload_all', { form, timeoutMs: 120_000 })).data?.file_token;
-  if (!token) throw new Error('Lark nhận file nhưng không trả file_token.');
-
-  const dim = imageSize(file.buffer);
-  const item = { file_token: token, ...(dim ? { image_width: dim.width, image_height: dim.height } : {}) };
+/** Lấy file rồi đẩy lên Lark. Không trả buffer ra ngoài, để rời hàng đợi là bộ nhớ được giải phóng. */
+async function uploadMedia(api, a, inline, deadline) {
   try {
-    await api.post(`${tablePath(a)}/append_attachments`, {
-      body: { attachments: { [recordId]: { [field.id || a.field_id]: [item] } } },
+    const file = inline || (await api.download(a.file_url, { maxBytes: UPLOAD_MAX_MB * MB, timeoutMs: Math.max(1, deadline - Date.now()) }));
+    if (!file.buffer.length) throw new Error('File rỗng.');
+    const name = cleanName(a.file_name?.trim() || file.name, file.mime);
+    // Link chia sẻ (Drive, Lark, OneDrive…) trả trang web chứ không phải file
+    if (file.mime === 'text/html' && !/\.html?$/i.test(name)) {
+      throw new Error('Link này trả về một trang web, không phải file — cần link tải thẳng, không đòi đăng nhập.');
+    }
+
+    const form = new FormData();
+    form.set('file_name', name);
+    form.set('parent_type', 'bitable_file');
+    form.set('parent_node', a.base_token.trim());
+    form.set('size', String(file.buffer.length));
+    form.set('file', new Blob([file.buffer]), name);
+    const token = (await api.post('/open-apis/drive/v1/medias/upload_all', { form, timeoutMs: UPLOAD_MS, deadline })).data?.file_token;
+    if (!token) throw new Error('Lark nhận file nhưng không trả file_token.');
+    return { token, name, size: file.buffer.length, dim: imageSize(file.buffer) };
+  } catch (e) {
+    // Trừ hao: hẹn giờ của Node có thể nổ sớm hơn Date.now() một chút
+    if (Date.now() < deadline - 50) throw e;
+    throw new Error(`Quá ${UPLOAD_MS / 1000} giây mà chưa chuyển xong file — chưa gắn gì vào bản ghi. Thử file nhỏ hơn hoặc link nhanh hơn.`, { cause: e });
+  }
+}
+
+/**
+ * Nối file vào ô — bước KHÔNG lặp lại được: gửi hai lần là ô có hai bản. Vì vậy chỉ
+ * gửi một lần, và khi không rõ kết quả thì nói là không rõ thay vì bảo gọi lại.
+ */
+async function attach(api, a, recordId, fieldId, { token, dim }) {
+  const item = { file_token: token, ...(dim ? { image_width: dim.width, image_height: dim.height } : {}) };
+  let r;
+  try {
+    r = await api.post(`${tablePath(a)}/append_attachments`, {
+      body: { attachments: { [recordId]: { [fieldId]: [item] } } },
+      tries: 1,
+      timeoutMs: ATTACH_MS,
+      deadline: Date.now() + ATTACH_MS,
     });
   } catch (e) {
-    e.message += ' — file đã tải lên nhưng CHƯA gắn được vào bản ghi; kiểm lại record_id và quyền sửa bản ghi.';
-    throw e;
+    // Lỗi mạng của fetch là DOMException, `message` chỉ đọc — phải dựng lỗi mới
+    const refused = e instanceof LarkError && e.code !== 'non_json';
+    const err = new Error(
+      `${e.message} — ` + (refused
+        ? 'file đã tải lên nhưng CHƯA gắn được vào bản ghi; kiểm lại record_id và quyền sửa bản ghi.'
+        : 'file đã tải lên nhưng CHƯA RÕ đã gắn vào bản ghi hay chưa. Đọc lại bản ghi trước khi gọi lại, kẻo bị trùng.'),
+      { cause: e },
+    );
+    if (refused) err.code = e.code;
+    throw err;
   }
-  return { record_id: recordId, field: field.name || a.field_id, file_token: token, file_name: name, size_bytes: file.buffer.length };
+  // Lark trả lại danh sách file đang có trong ô; phải thấy file mình vừa gắn ở đó
+  const cell = r.data?.attachments?.[recordId]?.[fieldId];
+  if (!Array.isArray(cell) || !cell.some((f) => f?.file_token === token)) {
+    throw new Error('Lark nhận lệnh nhưng không xác nhận file đã nằm trong ô. Kiểm record_id và đọc lại bản ghi trước khi gọi lại.');
+  }
 }
 
 /** Lark từ chối bước thiếu tiêu đề (800004006 "step title is empty") — điền sẵn. */

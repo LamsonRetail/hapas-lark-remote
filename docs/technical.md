@@ -146,6 +146,7 @@ hapas-lark-remote/
 │  ├─ files.js            tool xuất file → trả link tải, không phải đường dẫn ổ đĩa
 │  ├─ download.js         tải file từ URL người dùng đưa, chỉ nối tới IP công khai
 │  ├─ image-size.js       đọc kích thước ảnh từ phần đầu file
+│  ├─ limiter.js          giới hạn số lượt tải file lớn cùng lúc (3), kẻo hết RAM
 │  ├─ config.js           đọc .env, chọn host theo LARK_DOMAIN, version từ package.json
 │  └─ tools/
 │     ├─ index.js         gom spec, chặn trùng tên + tool chưa phân loại
